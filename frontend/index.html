@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>桌球發球機落點預測</title>
-  <link rel="stylesheet" href="/static/styles.css?v=94">
-  <script src="/static/app.js?v=32" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=96">
+  <script src="/static/app.js?v=34" defer></script>
 </head>
 <body>
   <div id="page-start" aria-hidden="true"></div>
@@ -59,6 +59,7 @@
 
         <section class="panel" id="independent-test" aria-labelledby="test-heading">
           <h2 id="test-heading">正式模型獨立測試</h2>
+          <p class="field-help">新一輪實測完成後，先在這裡評估，再到「模型訓練」上傳。模型沒看過的資料，才能測出真實準確率。</p>
           <form id="test-form">
             <label class="file-picker" for="test-file">
               <span class="file-icon" aria-hidden="true"></span>
@@ -202,6 +203,8 @@
                   <dl class="model-result-scores">
                     <div data-model="RFx"><dt>Random Forest</dt><dd></dd></div>
                     <div data-model="ETx"><dt>Extra Trees</dt><dd></dd></div>
+                    <div data-model="HGBx"><dt>梯度提升樹</dt><dd></dd></div>
+                    <div data-model="ENSx"><dt>三模型平均</dt><dd></dd></div>
                   </dl>
                 </section>
                 <section class="model-result" data-axis="y" aria-labelledby="model-result-y-heading">
@@ -210,6 +213,8 @@
                   <dl class="model-result-scores">
                     <div data-model="RFy"><dt>Random Forest</dt><dd></dd></div>
                     <div data-model="ETy"><dt>Extra Trees</dt><dd></dd></div>
+                    <div data-model="HGBy"><dt>梯度提升樹</dt><dd></dd></div>
+                    <div data-model="ENSy"><dt>三模型平均</dt><dd></dd></div>
                   </dl>
                 </section>
               </div>
@@ -281,7 +286,21 @@
           <div class="report-content">
             <p id="test-source" class="report-meta"></p>
             <p id="test-count" class="report-meta"></p>
-            <div id="test-metrics"></div>
+            <p id="test-overlap" class="report-meta"></p>
+            <dl class="validation-hits" id="test-hits" aria-label="獨立測試命中率">
+              <div>
+                <dt>預測的 X、Y 四捨五入後，兩個都猜中實際格子</dt>
+                <dd><span data-count></span> 球，<strong data-rate></strong></dd>
+              </div>
+              <div>
+                <dt>預測點到實際落點的直線距離不超過 1 格</dt>
+                <dd><span data-count></span> 球，<strong data-rate></strong></dd>
+              </div>
+            </dl>
+            <details class="report-details">
+              <summary>查看完整誤差指標</summary>
+              <div id="test-metrics" class="report-detail-content"></div>
+            </details>
           </div>
         </section>
       </section>

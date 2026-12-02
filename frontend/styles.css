@@ -38,13 +38,19 @@
   --gap: clamp(1.25rem, 3vw, 2rem);
   --content-gap: 1.125rem;
   --label-gap: 0.5rem;
+  /* Material 3 standard motion springs, converted to curves for the web. */
   --motion-press: 45ms;
-  --motion-quick: 140ms;
-  --motion-settle: 180ms;
-  --motion-page: 220ms;
-  --motion-ease: cubic-bezier(0.22, 0.85, 0.25, 1);
-  --motion-color: var(--motion-quick) var(--motion-ease);
-  --press-release: var(--motion-settle) var(--motion-ease);
+  --motion-exit: 90ms;
+  --motion-effects-fast: 150ms;
+  --motion-effects-default: 200ms;
+  --motion-spatial-fast: 350ms;
+  --motion-ease-exit: cubic-bezier(0.3, 0, 1, 1);
+  --motion-ease-effects-fast: cubic-bezier(0.31, 0.94, 0.34, 1);
+  --motion-ease-effects: cubic-bezier(0.34, 0.8, 0.34, 1);
+  --motion-ease-spatial: cubic-bezier(0.27, 1.06, 0.18, 1);
+  --motion-color: var(--motion-effects-fast) var(--motion-ease-effects-fast);
+  --press-release: var(--motion-effects-default) var(--motion-ease-effects);
+  --motion-spatial: var(--motion-spatial-fast) var(--motion-ease-spatial);
   --bottom-fade-height: clamp(2.25rem, 6vh, 3.5rem);
   background: var(--page);
   color: var(--text);
@@ -79,7 +85,9 @@ p:empty { display: none; }
   margin-block-start: clamp(0.75rem, 2.5vw, 1.5rem);
 }
 
-body:has(.site-header.is-scrolled) { --toolbar-tint: color-mix(in srgb, var(--surface) 66%, transparent); }
+/* Scope the tint change to the two toolbars so scrolling past the top does not restyle the whole page. */
+.site-header.is-scrolled .header-inner,
+.shell:has(.site-header.is-scrolled) ~ .bottom-navigation { --toolbar-tint: color-mix(in srgb, var(--surface) 66%, transparent); }
 
 .site-header::before, body::after { content: ""; }
 
@@ -228,7 +236,7 @@ main {
   background: var(--accent-quiet);
   pointer-events: none;
   transform: translateY(0);
-  transition: transform var(--motion-page) var(--motion-ease);
+  transition: transform var(--motion-spatial);
 }
 
 .site-navigation:has([href="#prediction-view"][aria-current="page"])::before {
@@ -282,6 +290,7 @@ main {
 .header-inner:has(.model-state[data-state="training"]) { --model-indicator: var(--accent); }
 
 .workspace {
+  transform-origin: 50% 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: start;
@@ -442,7 +451,7 @@ select { appearance: none; padding-inline-end: 2rem; cursor: pointer; }
         transition: border-color var(--motion-color), background-color var(--motion-color);
       }
       #measured-status:active { transition-duration: var(--motion-press); }
-      #measured-status::picker-icon { transition: transform var(--press-release); }
+      #measured-status::picker-icon { transition: transform var(--motion-spatial); }
 
       #measured-status option { transition: background-color var(--motion-color); }
       #measured-status option:active { transition-duration: var(--motion-press); }
@@ -451,8 +460,8 @@ select { appearance: none; padding-inline-end: 2rem; cursor: pointer; }
         opacity: 0;
         translate: 0 -4px;
         pointer-events: none;
-        transition: opacity var(--press-release), translate var(--press-release),
-          display var(--motion-settle) allow-discrete, overlay var(--motion-settle) allow-discrete;
+        transition: opacity var(--press-release), translate var(--motion-spatial),
+          display var(--motion-effects-default) allow-discrete, overlay var(--motion-effects-default) allow-discrete;
       }
 
       #measured-status:open::picker(select) {
@@ -478,7 +487,7 @@ select { appearance: none; padding-inline-end: 2rem; cursor: pointer; }
   padding: 0.75rem 1rem;
   border-radius: var(--radius-overlay);
   background: var(--accent-quiet);
-  transition: background-color var(--motion-color), border-color var(--motion-color), scale var(--press-release);
+  transition: background-color var(--motion-color), border-color var(--motion-color), scale var(--motion-spatial);
 }
 
 .file-picker:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -555,7 +564,6 @@ button {
   font-size: 0.875rem;
   font-weight: 680;
   cursor: pointer;
-  transition: background-color var(--motion-color), scale var(--press-release);
   touch-action: manipulation;
 }
 
@@ -591,7 +599,7 @@ button:disabled { --inner-rim-tint: var(--line); background-color: var(--disable
 
 @media (prefers-reduced-motion: no-preference) {
   .action-button {
-    transition: background-color var(--motion-color), border-color var(--motion-color), scale var(--press-release);
+    transition: background-color var(--motion-color), border-color var(--motion-color), scale var(--motion-spatial);
   }
   .action-button:not(:disabled):active {
     scale: 0.995;
@@ -691,7 +699,6 @@ progress { display: block; inline-size: 100%; block-size: 0.55rem; margin: 0; ac
 }
 
 .report-content { grid-template-columns: minmax(0, 1fr); }
-.report-content h3 { margin-block-start: 0.5rem; font-size: 1.05rem; }
 :is(#report, #training-data-summary) { --inner-rim-tint: var(--control-line); }
 
 .report-block, .report-block-header, .report-detail-content, .validation-error-overview {
@@ -1359,11 +1366,13 @@ thead th { font-size: 0.875rem; font-weight: 600; }
   .site-header {
     --header-offset: calc(0.75rem + var(--mobile-safe-top));
     --compact-header-width: 16.5rem;
-    --header-resize: 310ms cubic-bezier(0.28, 0.04, 0.22, 1);
-    --header-status-fade: 125ms ease-out;
+    --header-resize: var(--motion-spatial);
+    --header-status-fade: var(--motion-color);
     min-block-size: 5.625rem;
     margin-block-start: var(--header-offset);
     pointer-events: none;
+    /* The header keeps a fixed height, so its resize animation never needs to relayout the page below. */
+    contain: layout;
   }
 
   .site-header::before { display: none; }
@@ -1407,7 +1416,7 @@ thead th { font-size: 0.875rem; font-weight: 600; }
     inline-size: 0.35rem;
     margin-inline-start: 0.55rem;
     opacity: 1;
-    transition-delay: 0ms, 0ms, 90ms;
+    transition-delay: 0ms, 0ms, var(--motion-exit);
   }
 
   .model-state {
@@ -1415,7 +1424,7 @@ thead th { font-size: 0.875rem; font-weight: 600; }
     justify-self: center;
     grid-row: 2;
     border-radius: var(--radius-control);
-    transition: opacity var(--header-status-fade) 100ms;
+    transition: opacity var(--header-status-fade) var(--motion-exit);
   }
 
   .site-header.is-compact .model-state { opacity: 0; transition-delay: 0ms; pointer-events: none; }
@@ -1474,10 +1483,9 @@ thead th { font-size: 0.875rem; font-weight: 600; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .site-header::before, .header-inner, .brand::after, .model-state,
-  .bottom-navigation, main::before, body::after, .file-picker, button, .site-navigation a { transition: none; }
+  .site-header::before, .header-inner, .brand::after, .model-state, .bottom-navigation, main::before, body::after,
+  .file-picker, .site-navigation a, .site-navigation::before { transition: none; }
   .file-picker:active:not(:has(input:disabled)) { scale: none; }
-  .site-navigation::before, .site-navigation a:active { transition: none; }
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {

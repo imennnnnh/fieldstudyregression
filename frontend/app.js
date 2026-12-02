@@ -7,24 +7,35 @@ const navigation = byId("site-navigation");
 const bottomNavigation = byId("bottom-navigation");
 const wideLayout = window.matchMedia("(min-width: 46rem)");
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-const motionStyles = getComputedStyle(document.documentElement);
-const motion = {
-  settle: parseFloat(motionStyles.getPropertyValue("--motion-settle")),
-  page: parseFloat(motionStyles.getPropertyValue("--motion-page")),
-  easing: motionStyles.getPropertyValue("--motion-ease").trim(),
+// Material 3 motion tokens. The CSS variables are the source of truth; these values are
+// the fallback if the stylesheet has not been applied when an animation starts.
+const motionTokens = {
+  exit: ["--motion-exit", "--motion-ease-exit", 90, "cubic-bezier(0.3, 0, 1, 1)"],
+  effects: ["--motion-effects-default", "--motion-ease-effects", 200, "cubic-bezier(0.34, 0.8, 0.34, 1)"],
+  spatial: ["--motion-spatial-fast", "--motion-ease-spatial", 350, "cubic-bezier(0.27, 1.06, 0.18, 1)"],
 };
-const revealAnimations = new Map();
+
+function motionToken(name) {
+  const [durationName, easingName, fallbackDuration, fallbackEasing] = motionTokens[name];
+  const styles = getComputedStyle(document.documentElement);
+  const duration = parseFloat(styles.getPropertyValue(durationName));
+  const easing = styles.getPropertyValue(easingName).trim();
+  return {
+    duration: Number.isFinite(duration) && duration >= 0 ? duration : fallbackDuration,
+    easing: easing || fallbackEasing,
+  };
+}
+const runningAnimations = new Set();
 let activeView = null;
+let viewExit = null;
 const views = [
   {
     id: "training-view", link: byId("training-link"), mobileLink: byId("mobile-training-link"),
     heading: byId("training-heading"),
-    panels: [byId("training"), byId("independent-test")],
   },
   {
     id: "prediction-view", link: byId("prediction-link"), mobileLink: byId("mobile-prediction-link"),
     heading: byId("prediction-heading"),
-    panels: [byId("prediction"), byId("prediction-heatmap")],
   },
 ];
 const files = byId("files");
@@ -41,7 +52,6 @@ const predictionHeatmap = byId("prediction-heatmap-grid");
 const predictionMarker = byId("prediction-heatmap-marker");
 const heatmapCells = [];
 const number = new Intl.NumberFormat("zh-TW");
-const cells = [1, 2, 3, 4, 5];
 const foldLabels = [..."ABCDE"];
 const phases = {
   uploading: "上傳資料",
@@ -72,30 +82,47 @@ let pollTimer;
 const formatLanding = (x, y) => "(" + x + ", " + y + ")";
 const activeJob = (job) => job.status === "uploading" || job.status === "running";
 
-function reveal(element, { distance = 4, scale = 1, duration = motion.settle } = {}) {
-  if (reduceMotion.matches || document.hidden || element.closest("[hidden]") ||
-      typeof element.animate !== "function" || revealAnimations.has(element)) return;
-  const start = { opacity: 0.88 };
-  const end = { opacity: 1 };
-  if (distance) {
-    start.translate = `0 ${distance}px`;
-    end.translate = "0 0";
-  }
-  if (scale !== 1) {
-    start.scale = scale;
-    end.scale = 1;
-  }
-  const animation = element.animate([start, end], {
-    duration, easing: motion.easing,
-  });
-  revealAnimations.set(element, animation);
-  animation.onfinish = () => {
-    if (revealAnimations.get(element) === animation) revealAnimations.delete(element);
-  };
+function canAnimate(element) {
+  return !reduceMotion.matches && !document.hidden && !element.closest("[hidden]") &&
+    typeof element.animate === "function";
 }
 
-function revealView(view, distance) {
-  for (const panel of view.panels) reveal(panel, { distance, duration: motion.page });
+// Only opacity, translate and scale are animated, so the compositor can run them off the main thread.
+// Animation is decoration: if the browser rejects one, skip it and let the page keep working.
+function animate(element, keyframes, tokenName, options) {
+  let animation;
+  try {
+    animation = element.animate(keyframes, { ...motionToken(tokenName), ...options });
+  } catch (error) {
+    console.warn("略過動畫：", error);
+    return null;
+  }
+  runningAnimations.add(animation);
+  const forget = () => runningAnimations.delete(animation);
+  animation.addEventListener("finish", forget);
+  animation.addEventListener("cancel", forget);
+  return animation;
+}
+
+function reveal(element, { distance = 8, scale = 1 } = {}) {
+  if (!canAnimate(element)) return;
+  for (const animation of runningAnimations) {
+    if (animation.effect.target === element) animation.cancel();
+  }
+  animate(element, { opacity: [0, 1] }, "effects");
+  const movement = {};
+  if (distance) movement.translate = [`0 ${distance}px`, "0 0"];
+  if (scale !== 1) movement.scale = [scale, 1];
+  if (Object.keys(movement).length) animate(element, movement, "spatial");
+}
+
+function markCurrentLinks(view) {
+  for (const item of views) {
+    for (const link of [item.link, item.mobileLink]) {
+      if (item === view) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+  }
 }
 
 function showView(view, moveFocus = false) {
@@ -104,18 +131,41 @@ function showView(view, moveFocus = false) {
     byId(activeView.id).style.removeProperty("padding-block-end");
   }
   activeView = view;
-  for (const item of views) {
-    byId(item.id).hidden = item !== view;
-    for (const link of [item.link, item.mobileLink]) {
-      if (item === view) link.setAttribute("aria-current", "page");
-      else link.removeAttribute("aria-current");
-    }
-  }
+  for (const item of views) byId(item.id).hidden = item !== view;
+  markCurrentLinks(view);
   if (moveFocus) {
     window.scrollTo(0, 0);
     view.heading.focus({ preventScroll: true });
-    if (changed) revealView(view, wideLayout.matches ? 4 : 0);
+    if (changed) reveal(byId(view.id), { distance: 0, scale: 0.98 });
   }
+}
+
+// Material 3 "fade through" between top-level destinations: the old page fades out
+// quickly, then the new page fades in. The navigation indicator moves immediately.
+function goToView(view) {
+  if (viewExit) {
+    clearTimeout(viewExit.timer);
+    viewExit.animation?.cancel();
+    viewExit = null;
+  }
+  const outgoing = byId(activeView.id);
+  if (view === activeView || !canAnimate(outgoing)) {
+    showView(view, true);
+    return;
+  }
+  markCurrentLinks(view);
+  const animation = animate(outgoing, { opacity: [1, 0] }, "exit", { fill: "forwards" });
+  if (!animation) {
+    showView(view, true);
+    return;
+  }
+  // A timer, not the animation's finish event, so the page still switches if frames are throttled.
+  const timer = setTimeout(() => {
+    viewExit = null;
+    animation.cancel();
+    showView(view, true);
+  }, motionToken("exit").duration);
+  viewExit = { animation, timer };
 }
 
 function viewFromLocation() {
@@ -127,7 +177,7 @@ function navigate(event, view) {
   event.preventDefault();
   const hash = "#" + view.id;
   if (window.location.hash !== hash) window.history.pushState(null, "", hash);
-  showView(view, true);
+  goToView(view);
 }
 
 for (const view of views) {
@@ -135,7 +185,7 @@ for (const view of views) {
   view.mobileLink.addEventListener("click", (event) => navigate(event, view));
 }
 brand.addEventListener("click", (event) => navigate(event, views[0]));
-window.addEventListener("hashchange", () => showView(viewFromLocation(), true));
+window.addEventListener("hashchange", () => goToView(viewFromLocation()));
 
 wideLayout.addEventListener("change", () => {
   const previousNavigation = wideLayout.matches ? bottomNavigation : navigation;
@@ -146,8 +196,7 @@ wideLayout.addEventListener("change", () => {
 });
 reduceMotion.addEventListener("change", () => {
   if (!reduceMotion.matches) return;
-  for (const animation of revealAnimations.values()) animation.cancel();
-  revealAnimations.clear();
+  for (const animation of runningAnimations) animation.cancel();
 });
 showView(viewFromLocation());
 
@@ -499,21 +548,27 @@ function renderEvaluation(id, caption, batches) {
   ]));
 }
 
+function percent(count, total) {
+  return (100 * count / total).toFixed(1) + "%";
+}
+
+function renderHits(list, hits, balls) {
+  list.hidden = !hits || balls === 0;
+  if (list.hidden) return;
+  for (const [index, count] of [hits.same_cell, hits.within_one].entries()) {
+    const row = list.children[index];
+    row.querySelector("[data-count]").textContent = `${number.format(count)} / ${number.format(balls)}`;
+    row.querySelector("[data-rate]").textContent = percent(count, balls);
+  }
+}
+
 function renderValidationErrors(evaluation, baseline, hits) {
   const modelDistance = evaluation.mean_distance;
   const baselineDistance = baseline.mean_distance;
   // Round the scale up to a half-grid step and give two zero values a visible scale.
   const maximum = Math.max(0.5, Math.ceil(Math.max(modelDistance, baselineDistance) * 2) / 2);
   byId("validation-count").textContent = `依五折驗證的 ${number.format(evaluation.balls)} 顆有效球計算，每球同權`;
-  const hitList = byId("validation-hits");
-  hitList.hidden = !hits || evaluation.balls === 0;
-  if (!hitList.hidden) {
-    for (const [index, count] of [hits.same_cell, hits.within_one].entries()) {
-      const row = hitList.children[index];
-      row.querySelector("[data-count]").textContent = `${number.format(count)} / ${number.format(evaluation.balls)}`;
-      row.querySelector("[data-rate]").textContent = `${(100 * count / evaluation.balls).toFixed(1)}%`;
-    }
-  }
+  renderHits(byId("validation-hits"), hits, evaluation.balls);
   byId("validation-mean-distance").textContent = modelDistance.toFixed(2);
   byId("validation-x-mae").textContent = `${evaluation.x.mae.toFixed(2)} 格`;
   byId("validation-y-mae").textContent = `${evaluation.y.mae.toFixed(2)} 格`;
@@ -579,7 +634,12 @@ function renderModelSelection(report) {
   }
 
   byId("selection-run").textContent = "訓練批次 " + report.run_id;
+  const algorithms = { RF: "Random Forest", ET: "Extra Trees", HGB: "梯度提升樹", ENS: "三模型平均" };
   const names = { baseline_x: "X 軸基準線（僅供比較）", baseline_y: "Y 軸基準線（僅供比較）" };
+  for (const [key, label] of Object.entries(algorithms)) {
+    names[key + "x"] = "X 軸 " + label;
+    names[key + "y"] = "Y 軸 " + label;
+  }
   renderTable("scores", "五折平均 MSE（格²，每折同權）", ["模型", ...foldLabels, "五折平均"],
     Object.entries(report.selection).map(([name, candidate]) => [
       names[name] ?? name, ...foldLabels.map((fold) => candidate.folds[fold].toFixed(4)),
@@ -606,12 +666,11 @@ function renderReport(report) {
   const summary = byId("training-data-summary");
   const summaryWasHidden = summary.hidden;
   summary.hidden = false;
-  if (summaryWasHidden) reveal(byId("training-data-summary-heading"));
-
   const content = byId("report");
   const firstAppearance = content.hidden;
   content.hidden = false;
-  if (firstAppearance) reveal(byId("report-heading"));
+  if (summaryWasHidden) reveal(summary);
+  if (firstAppearance) reveal(content);
 }
 
 function clearTestResult() {
@@ -619,6 +678,7 @@ function clearTestResult() {
   byId("test-result").hidden = true;
   setText(byId("test-source"), "");
   setText(byId("test-count"), "");
+  setText(byId("test-overlap"), "");
   byId("test-metrics").replaceChildren();
 }
 
@@ -626,11 +686,32 @@ function renderTestReport(result) {
   byId("test-source").textContent =
     "測試檔案 " + result.filename + "　正式模型批次 " + result.run_id;
   byId("test-count").textContent = formatCounts(result.counts) + "。以有效球計算誤差，每球同權。";
+  const balls = result.evaluation.balls;
+  renderHits(byId("test-hits"), result.hits, balls);
+  renderTestOverlap(result, balls);
   renderEvaluation("test-metrics", "獨立測試誤差", [["正式模型", result.evaluation]]);
   testedRun = result.run_id;
   const report = byId("test-result");
   report.hidden = false;
-  reveal(byId("test-result-heading"));
+  reveal(report);
+}
+
+function renderTestOverlap(result, balls) {
+  const seen = result.seen_balls;
+  const unseen = result.unseen;
+  let message = number.format(balls) + " 顆有效球的四參數組合都沒用於訓練，上面就是模型面對新資料的準確率。";
+  if (seen === balls) {
+    message = "注意：這份資料的四參數組合全部已用於訓練，模型等於考自己看過的題目，分數會偏高，" +
+      "不能代表新資料的準確率。請改用尚未上傳訓練的新資料。";
+  } else if (unseen) {
+    message = "注意：其中 " + number.format(seen) + " 顆球的四參數組合已用於訓練，分數會偏高。只看從未訓練過的 " +
+      number.format(unseen.balls) + " 顆球：兩個都猜中格子 " + percent(unseen.same_cell, unseen.balls) +
+      "、距離不超過 1 格 " + percent(unseen.within_one, unseen.balls) + "，這組才代表新資料的準確率。";
+  }
+  const element = byId("test-overlap");
+  setText(element, message);
+  element.classList.toggle("note", seen > 0);
+  element.classList.toggle("report-meta", seen === 0);
 }
 
 function observePublishedRun(runId) {

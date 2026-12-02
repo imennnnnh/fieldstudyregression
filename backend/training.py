@@ -6,24 +6,32 @@ from math import floor, hypot, sqrt
 from statistics import mean
 
 import numpy as np
-from sklearn.ensemble import ExtraTreesRegressor, RandomForestRegressor
+from sklearn.ensemble import (
+    ExtraTreesRegressor, HistGradientBoostingRegressor, RandomForestRegressor, VotingRegressor,
+)
 from sklearn.metrics import mean_squared_error
 from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
 
 from .excel_loader import PARAMETERS, PARAMETER_KEYS
 
 
 FOLDS = "ABCDE"
-TREE_COUNT = 500
+TREE_COUNT = 300
 RANDOM_SEED = 42
-ALGORITHMS = {"RF": RandomForestRegressor, "ET": ExtraTreesRegressor}
+# 個別模型先在五折中各自訓練；ENS 為三者預測平均，不另外訓練。
+BASE_ALGORITHMS = ("RF", "ET", "HGB")
+ALGORITHMS = (*BASE_ALGORITHMS, "ENS")
 CANDIDATES = {
     f"{algorithm}{axis}": (algorithm, column)
     for column, axis in enumerate("xy")
     for algorithm in ALGORITHMS
 }
+CROSS_VALIDATION_FITS = len(FOLDS) * 2 * len(BASE_ALGORITHMS)
 REPORT_NOTE = (
     "五折成績來自各折留出的球，同一套五折也用於選模。"
+    "候選模型為 Random Forest、Extra Trees、梯度提升樹及三者平均，旋球以圓盤角度轉換並加入參數交互項。"
     "正式 X、Y 模型用本批全部有效球重訓，正式模型的表現由另備的獨立測試資料評估。"
 )
 
@@ -152,14 +160,53 @@ def summarize_data(balls, features, coordinates):
     }
 
 
+def engineer(features):
+    """把四參數轉成模型特徵：旋球是 360° 圓盤（01 上、16、31 下、46），改用角度的 sin/cos，再加上物理交互項。"""
+    features = np.asarray(features, dtype=float)
+    angle, position, spin, strength = features.T
+    theta = (spin - 1) * (2 * np.pi / 60)
+    side, top = np.sin(theta), np.cos(theta)
+    return np.column_stack((
+        angle, position, side, top, strength,
+        strength * side, strength * top, angle * strength, (position - 5) * side, angle * top,
+    ))
+
+
+def make_estimator(algorithm):
+    if algorithm == "RF":
+        return RandomForestRegressor(
+            n_estimators=TREE_COUNT, min_samples_leaf=3, max_features=0.6,
+            n_jobs=-1, random_state=RANDOM_SEED,
+        )
+    if algorithm == "ET":
+        return ExtraTreesRegressor(
+            n_estimators=TREE_COUNT, min_samples_leaf=3, max_features=1.0,
+            n_jobs=-1, random_state=RANDOM_SEED,
+        )
+    if algorithm == "HGB":
+        # early_stopping 預設在超過一萬筆時自動開啟並抽走一成資料，固定關閉讓資料變多時行為一致。
+        return HistGradientBoostingRegressor(
+            max_iter=400, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=10,
+            l2_regularization=1.0, early_stopping=False, random_state=RANDOM_SEED,
+        )
+    return VotingRegressor([(name, make_estimator(name)) for name in BASE_ALGORITHMS])
+
+
+def single_threaded(model):
+    """訓練完改成單執行緒；單球預測時多執行緒的啟動成本比計算本身還高。"""
+    estimator = model.named_steps["model"]
+    for fitted in estimator.estimators_ if isinstance(estimator, VotingRegressor) else [estimator]:
+        if "n_jobs" in fitted.get_params():
+            fitted.set_params(n_jobs=None)
+    return model
+
+
 def make_model(algorithm):
-    return ALGORITHMS[algorithm](
-        n_estimators=TREE_COUNT,
-        max_features=2,
-        max_depth=None,
-        bootstrap=algorithm == "RF",
-        random_state=RANDOM_SEED,
-    )
+    """回傳可直接輸入原始四參數的模型；特徵轉換一併保存在模型內。"""
+    return Pipeline([
+        ("features", FunctionTransformer(engineer, validate=True)),
+        ("model", make_estimator(algorithm)),
+    ])
 
 
 def landing_errors(actual, predicted):
@@ -254,21 +301,29 @@ def train(balls, counts, run_id, progress):
             estimates = [average] * len(validation)
             scores[name][fold] = float(mean_squared_error(coordinates[validation, column], estimates))
             predictions[name].update(dict.fromkeys(ids, average))
-        for name, (algorithm, column) in CANDIDATES.items():
-            progress("cross_validation", f"{fold} 折 {name}", fold=fold, model=name, completed=completed, total=20)
-            model = make_model(algorithm).fit(features[training], coordinates[training, column])
-            estimates = model.predict(features[validation])
-            scores[name][fold] = float(mean_squared_error(coordinates[validation, column], estimates))
-            predictions[name].update(zip(ids, map(float, estimates), strict=True))
-            completed += 1
+        for column, axis in enumerate("xy"):
+            estimates = {}
+            for algorithm in BASE_ALGORITHMS:
+                progress("cross_validation", f"{fold} 折 {algorithm}{axis}",
+                         completed=completed, total=CROSS_VALIDATION_FITS)
+                model = make_model(algorithm).fit(features[training], coordinates[training, column])
+                estimates[algorithm] = model.predict(features[validation])
+                completed += 1
+            estimates["ENS"] = np.mean([estimates[algorithm] for algorithm in BASE_ALGORITHMS], axis=0)
+            for algorithm, values in estimates.items():
+                name = f"{algorithm}{axis}"
+                scores[name][fold] = float(mean_squared_error(coordinates[validation, column], values))
+                predictions[name].update(zip(ids, map(float, values), strict=True))
 
-    progress("evaluating", "選出 X、Y 模型並計算整批評估", completed=20, total=20)
+    progress("evaluating", "選出 X、Y 模型並計算整批評估",
+             completed=CROSS_VALIDATION_FITS, total=CROSS_VALIDATION_FITS)
     selection = {
         name: {"folds": fold_scores, "mean": mean(fold_scores.values())}
         for name, fold_scores in scores.items()
     }
+    # 同分時依 ALGORITHMS 順序取前者。
     winners = {
-        axis: min((f"RF{axis}", f"ET{axis}"), key=lambda name: selection[name]["mean"])
+        axis: min((f"{algorithm}{axis}" for algorithm in ALGORITHMS), key=lambda name: selection[name]["mean"])
         for axis in "xy"
     }
     records = [
@@ -283,8 +338,8 @@ def train(balls, counts, run_id, progress):
     models = {}
     for column, axis in enumerate("xy"):
         winner = winners[axis]
-        progress("refitting", f"重訓 {axis.upper()} 軸 {winner}", model=winner, completed=column, total=2)
-        models[axis] = make_model(CANDIDATES[winner][0]).fit(features, coordinates[:, column])
+        progress("refitting", f"重訓 {axis.upper()} 軸 {winner}", completed=column, total=2)
+        models[axis] = single_threaded(make_model(CANDIDATES[winner][0]).fit(features, coordinates[:, column]))
     return models, records, {
         "run_id": run_id,
         "data": counts,
