@@ -32,6 +32,10 @@
   --panel-background: linear-gradient(var(--surface), var(--surface)) padding-box, var(--panel-rim) border-box;
   --panel-shadow: inset 0 -1px 0 var(--control), 0 3px 6px rgb(0 0 0 / 52%), 0 13px 24px -12px rgb(0 0 0 / 88%);
   --toolbar-tint: color-mix(in srgb, var(--surface) 76%, transparent);
+  /* Page switchers: labels, the selected label (also inside the lens) and the block under it. */
+  --nav-label: var(--muted);
+  --nav-selected: var(--accent);
+  --nav-well: var(--accent-quiet);
   --toolbar-blur: blur(8px);
   --frame-width: 2px;
   --gutter: clamp(1rem, 4vw, 3rem);
@@ -211,14 +215,14 @@ main {
   gap: var(--nav-gap);
 }
 
-.site-navigation a {
+.site-navigation a, .site-navigation .nav-lens-copy {
   position: relative;
   z-index: 1;
   display: flex;
   align-items: center;
   min-block-size: 2.75rem;
   padding: 0.5rem 0.8rem;
-  border-radius: var(--radius-control);
+  border-radius: 999px;
   color: var(--muted);
   font-weight: 600;
   text-decoration: none;
@@ -232,7 +236,7 @@ main {
   inset-block-start: var(--nav-inset);
   block-size: calc((100% - 2 * var(--nav-inset) - var(--nav-gap)) / 2);
   border: var(--frame-width) solid var(--accent-line);
-  border-radius: var(--radius-control);
+  border-radius: 999px;
   background: var(--accent-quiet);
   pointer-events: none;
   transform: translateY(0);
@@ -248,6 +252,162 @@ main {
 }
 .site-navigation a[aria-current="page"] {
   color: var(--accent);
+}
+
+/*
+ * Liquid glass selection, built by app.js (after Glisse, github.com/0kzh/glisse). At rest a dark well
+ * marks the current page. Held, the selection lifts into a clear lens that follows the pointer: the
+ * real labels get a lens-shaped hole, and the lens shows its own copy of them in the selected colour
+ * through an SVG filter that magnifies, splits into colour and frosts them at its rim. Well, lens,
+ * hole and copy all read the same animated variables, so they move as one. Without app.js, the
+ * ::before indicator above marks the page instead.
+ */
+@property --lens-x { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --lens-y { syntax: "<length>"; inherits: true; initial-value: 0px; }
+@property --lens-sx { syntax: "<number>"; inherits: true; initial-value: 1; }
+@property --lens-sy { syntax: "<number>"; inherits: true; initial-value: 1; }
+@property --lens-lift { syntax: "<number>"; inherits: true; initial-value: 0; }
+
+.site-navigation.has-lens::before { content: none; }
+
+.site-navigation.has-lens {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  transition: --lens-x var(--motion-spatial), --lens-y var(--motion-spatial), --lens-sx var(--motion-spatial),
+    --lens-sy var(--motion-spatial), --lens-lift var(--press-release), background-color var(--press-release);
+}
+
+/* While sliding, the lens trails the pointer closely instead of taking the full spatial curve. */
+.site-navigation.is-dragging {
+  transition-duration: 90ms, 90ms, 140ms, 140ms, var(--motion-effects-default), var(--motion-effects-default);
+}
+
+.site-navigation.lens-instant { transition: none; }
+
+.site-navigation.has-lens a { -webkit-user-drag: none; color: var(--nav-label); }
+@media (hover: hover) {
+  .site-navigation.has-lens:not(.is-pressed) a:not([aria-current]):hover { color: var(--text); }
+}
+.site-navigation.has-lens a[aria-current="page"] { color: var(--nav-selected); }
+/* Held, the lens carries the selected colour; the labels outside it all read alike. */
+.site-navigation.is-pressed a[aria-current="page"] { color: var(--nav-label); }
+.site-navigation.has-lens a:active, .site-navigation.is-pressed a { background-color: transparent; }
+
+.nav-well, .nav-lens {
+  position: absolute;
+  inset: 0 auto auto 0;
+  inline-size: var(--lens-w, 0px);
+  block-size: var(--lens-h, 0px);
+  border-radius: 999px;
+  pointer-events: none;
+  translate: var(--lens-x) var(--lens-y);
+  scale: var(--lens-sx) var(--lens-sy);
+}
+
+/* The resting selection: it slides with the lens but keeps its own size, so the gap around it is the
+   same on every side from the moment it reappears. */
+.nav-well {
+  z-index: 0;
+  border: var(--frame-width) solid var(--accent-line);
+  background: var(--nav-well);
+  opacity: calc(1 - var(--lens-lift));
+  scale: none;
+}
+
+/* Held, the lens is scaled more in height than in width. Its corners are set per axis, divided back by
+   each scale, so on screen its ends stay half circles and run parallel to the bar's. */
+.nav-lens {
+  --lens-round: calc(min(var(--lens-w, 0px) * var(--lens-sx), var(--lens-h, 0px) * var(--lens-sy)) / 2);
+  z-index: 2;
+  overflow: hidden;
+  border-radius: calc(var(--lens-round) / var(--lens-sx)) / calc(var(--lens-round) / var(--lens-sy));
+  background: rgb(255 255 255 / calc(var(--lens-lift) * 2%));
+  box-shadow: 0 6px 16px -4px rgb(0 0 0 / calc(var(--lens-lift) * 45%));
+}
+
+.nav-lens::before, .nav-lens::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: var(--lens-lift);
+}
+
+/* Light gathered under the pointer. */
+.nav-lens::before {
+  z-index: 1;
+  background: radial-gradient(circle at var(--lens-glare-x, 50%) var(--lens-glare-y, 30%), rgb(255 255 255 / 4%), transparent 60%);
+}
+
+/* A rim as thick as the bar's own border, brightest where light catches the top-left and bottom-right.
+   The lens is scaled while held, so the rim is thinned by the same amount to keep that width on screen. */
+.nav-lens::after {
+  z-index: 2;
+  padding: calc(var(--panel-border-width) / var(--lens-sy)) calc(var(--panel-border-width) / var(--lens-sx));
+  background: conic-gradient(rgb(255 255 255 / 32%), rgb(255 255 255 / 16%) 12.5%, rgb(255 255 255 / 62%) 37.5%,
+    rgb(255 255 255 / 16%) 62.5%, rgb(255 255 255 / 62%) 87.5%, rgb(255 255 255 / 32%));
+  mask: linear-gradient(#000, #000) content-box, linear-gradient(#000, #000);
+  mask-composite: exclude;
+}
+
+/* Not clipped itself (the lens clips it), so the filter's blur can reach past the edge. */
+.nav-lens-view {
+  position: absolute;
+  inset: 0;
+  filter: var(--lens-filter, none);
+  visibility: hidden;
+  /* Fades with the lift, so the bent copy is gone by the time the lens lands. */
+  opacity: var(--lens-lift);
+}
+
+.site-navigation.is-lensing .nav-lens-view { visibility: visible; }
+
+/* Undoes the lens's own scale, so the copied labels keep their size and line up with the real ones. */
+.nav-lens-zoom {
+  position: absolute;
+  inset: 0;
+  scale: calc(1 / var(--lens-sx)) calc(1 / var(--lens-sy));
+}
+
+.nav-lens-row {
+  position: absolute;
+  inset: 0 auto auto 0;
+  translate: calc(-1 * var(--lens-x)) calc(-1 * var(--lens-y));
+}
+
+.site-navigation .nav-lens-copy {
+  position: absolute;
+  z-index: auto;
+  color: var(--nav-selected);
+}
+
+/* The real labels give way wherever the lens is, so only its copy shows there. The hole fills back in
+   as the lens comes down (the first layer), crossfading with the copy, so nothing jumps when it lands. */
+.site-navigation.is-lensing a {
+  --hole-w: calc(var(--lens-w) * var(--lens-sx));
+  --hole-h: calc(var(--lens-h) * var(--lens-sy));
+  --hole-fill: rgb(0 0 0 / calc((1 - var(--lens-lift)) * 100%));
+  mask-image: linear-gradient(var(--hole-fill), var(--hole-fill)), var(--lens-hole), linear-gradient(#000, #000);
+  mask-position:
+    0 0,
+    calc(var(--lens-x) + (var(--lens-w) - var(--hole-w)) / 2 - var(--link-x))
+    calc(var(--lens-y) + (var(--lens-h) - var(--hole-h)) / 2 - var(--link-y)),
+    0 0;
+  mask-size: 100% 100%, var(--hole-w) var(--hole-h), 100% 100%;
+  mask-repeat: no-repeat;
+  mask-composite: add, exclude;
+}
+
+.lens-defs {
+  position: absolute;
+  inset: 0 auto auto 0;
+  inline-size: 0;
+  block-size: 0;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .model-state {
@@ -1469,13 +1629,14 @@ thead th { font-size: 0.875rem; font-weight: 600; }
     max-inline-size: 30rem;
     margin-inline: auto;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    /* A full pill, so its ends share a centre with the selection inside it and the lens held over it. */
+    border-radius: 999px;
   }
 
-  .bottom-navigation a {
+  .bottom-navigation a, .bottom-navigation .nav-lens-copy {
     justify-content: center;
     min-block-size: var(--mobile-nav-item-height);
     padding-inline: 0.35rem;
-    border-radius: 999px;
     font-size: 0.9rem;
     text-align: center;
   }
@@ -1486,7 +1647,6 @@ thead th { font-size: 0.875rem; font-weight: 600; }
     inline-size: calc((100% - 2 * var(--nav-inset) - var(--nav-gap)) / 2);
     block-size: auto;
     border-color: var(--accent-line);
-    border-radius: 999px;
     background: var(--accent-quiet);
     transform: translateX(0);
   }
@@ -1494,11 +1654,14 @@ thead th { font-size: 0.875rem; font-weight: 600; }
   .bottom-navigation:has([href="#prediction-view"][aria-current="page"])::before {
     transform: translateX(calc(100% + var(--nav-gap)));
   }
+
+  /* A vertical swipe that starts on the bar still scrolls the page. */
+  .bottom-navigation.has-lens { touch-action: pan-y; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .site-header::before, .header-inner, .brand::after, .model-state, .bottom-navigation, main::before, body::after,
-  .file-picker, .site-navigation a, .site-navigation::before { transition: none; }
+  .file-picker, .site-navigation a, .site-navigation::before, .site-navigation.has-lens { transition: none; }
   .file-picker:active:not(:has(input:disabled)) { scale: none; }
 }
 
@@ -1529,6 +1692,10 @@ thead th { font-size: 0.875rem; font-weight: 600; }
   .axis-chart-bar { background: Highlight; forced-color-adjust: none; }
   .site-navigation::before { background: transparent; border-color: Highlight; }
   .site-navigation a[aria-current="page"] { color: LinkText; }
+  .nav-lens-view, .nav-lens::before, .nav-lens::after { display: none; }
+  .nav-lens { background: transparent; box-shadow: none; }
+  .nav-well { opacity: 1; border: 0; background: transparent; outline: 2px solid Highlight; outline-offset: -2px; }
+  .site-navigation.is-lensing a { mask: none; }
   :focus-visible, .file-picker:has(input:focus-visible) { outline-color: Highlight; }
   select { appearance: auto; }
   .select-wrap::after { display: none; }

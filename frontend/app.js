@@ -124,6 +124,7 @@ function markCurrentLinks(view) {
       else link.removeAttribute("aria-current");
     }
   }
+  for (const state of lensNavs) restLens(state);
 }
 
 function showView(view, moveFocus = false) {
@@ -173,12 +174,16 @@ function viewFromLocation() {
   return views.find((view) => window.location.hash === "#" + view.id) ?? views[0];
 }
 
-function navigate(event, view) {
-  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
+function openView(view) {
   const hash = "#" + view.id;
   if (window.location.hash !== hash) window.history.pushState(null, "", hash);
   goToView(view);
+}
+
+function navigate(event, view) {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  openView(view);
 }
 
 for (const view of views) {
@@ -188,7 +193,347 @@ for (const view of views) {
 brand.addEventListener("click", (event) => navigate(event, views[0]));
 window.addEventListener("hashchange", () => goToView(viewFromLocation()));
 
+// Liquid glass selection for both navigation bars. Press anywhere on a bar and the selection lifts
+// into a clear lens under the finger or pointer, follows it, and on release snaps to the nearest page,
+// which then opens; taps go through the same path. The real labels get a lens-shaped hole and the lens
+// shows its own copy of them through an SVG filter that magnifies and frosts them at its rim.
+// The technique follows Glisse (MIT, github.com/0kzh/glisse), rewritten
+// without React; styles.css animates the shared variables, so lens, hole and copy move as one.
+const svgNamespace = "http://www.w3.org/2000/svg";
+const lensDefs = document.createElementNS(svgNamespace, "svg");
+lensDefs.setAttribute("class", "lens-defs");
+lensDefs.setAttribute("aria-hidden", "true");
+lensDefs.setAttribute("focusable", "false");
+document.body.append(lensDefs);
+const lensNavs = [];
+// How far a held lens grows, in px, along and across its bar.
+// The same on both, so a held lens stands out of its bar by the same amount on every side.
+const lensGrow = { x: [24, 24], y: [20, 20] };
+const liftProperties = ["--lens-sx", "--lens-sy", "--lens-lift"];
+let lensClickGuardUntil = 0;
+
+// The scale a held lens reaches on each axis, before any stretch from moving it.
+function liftScale(state, width, height) {
+  const [along, across] = lensGrow[state.axis];
+  return state.axis === "x" ? [1 + along / width, 1 + across / height] : [1 + across / width, 1 + along / height];
+}
+
+// A displacement field for the held lens: zero in the middle and, along a convex rim, pulling inward,
+// most at the very edge, so what lies under the rim is magnified toward it. Red holds the x shift and
+// green the y shift, around mid-grey; blue holds how far into the rim a point is, which the filter
+// uses to frost it. The field covers a margin around the lens for the frosting to reach.
+// It is worked out for the pill the held lens makes on screen, then handed back in the lens's own
+// units (before its uneven scale), so its rim stays round on screen.
+function lensField(width, height, scaleX, scaleY) {
+  const w = width * scaleX;
+  const h = height * scaleY;
+  const r = Math.min(w, h) / 2;
+  const short = Math.min(w, h);
+  const bezel = short * 0.44;
+  const bend = short * 0.26;
+  const margin = Math.ceil(bend) + 6;
+  const fieldW = Math.ceil(w) + margin * 2;
+  const fieldH = Math.ceil(h) + margin * 2;
+  const shift = new Float32Array(fieldW * fieldH * 2);
+  const rim = new Float32Array(fieldW * fieldH);
+  let largest = 0;
+  for (let y = 0; y < fieldH; y += 1) {
+    for (let x = 0; x < fieldW; x += 1) {
+      const px = x + 0.5 - fieldW / 2;
+      const py = y + 0.5 - fieldH / 2;
+      const qx = Math.abs(px) - (w / 2 - r);
+      const qy = Math.abs(py) - (h / 2 - r);
+      const depth = r - Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) - Math.min(Math.max(qx, qy), 0);
+      if (depth <= 0 || depth >= bezel) continue;
+      let nx = 0;
+      let ny = 0;
+      if (qx > 0 && qy > 0) {
+        const length = Math.hypot(qx, qy);
+        nx = Math.sign(px) * qx / length;
+        ny = Math.sign(py) * qy / length;
+      } else if (qx > qy) {
+        nx = Math.sign(px);
+      } else {
+        ny = Math.sign(py);
+      }
+      const fall = Math.exp(-((depth / (bezel * 0.5)) ** 2));
+      const index = y * fieldW + x;
+      shift[index * 2] = -nx * bend * fall / scaleX;
+      shift[index * 2 + 1] = -ny * bend * fall / scaleY;
+      rim[index] = fall;
+      largest = Math.max(largest, Math.abs(shift[index * 2]), Math.abs(shift[index * 2 + 1]));
+    }
+  }
+  const scale = Math.max(largest * 2, 1);
+  const canvas = document.createElement("canvas");
+  canvas.width = fieldW;
+  canvas.height = fieldH;
+  const context = canvas.getContext("2d");
+  const image = context.createImageData(fieldW, fieldH);
+  for (let index = 0; index < fieldW * fieldH; index += 1) {
+    image.data[index * 4] = Math.round((0.5 + shift[index * 2] / scale) * 255);
+    image.data[index * 4 + 1] = Math.round((0.5 + shift[index * 2 + 1] / scale) * 255);
+    image.data[index * 4 + 2] = Math.round(rim[index] * 255);
+    image.data[index * 4 + 3] = 255;
+  }
+  context.putImageData(image, 0, 0);
+  return {
+    href: canvas.toDataURL(),
+    scale,
+    box: {
+      x: width / 2 - fieldW / scaleX / 2, y: height / 2 - fieldH / scaleY / 2,
+      width: fieldW / scaleX, height: fieldH / scaleY,
+    },
+    blur: (1.6 / scaleX).toFixed(3) + " " + (1.6 / scaleY).toFixed(3),
+  };
+}
+
+function svgElement(name, attributes) {
+  const element = document.createElementNS(svgNamespace, name);
+  for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
+  return element;
+}
+
+// The labels are bent by the field, then the rim is frosted with a blur that fades out inward.
+function setLensFilter(filter, field) {
+  const { box } = field;
+  for (const [key, value] of Object.entries({
+    ...box, filterUnits: "userSpaceOnUse", primitiveUnits: "userSpaceOnUse", "color-interpolation-filters": "sRGB",
+  })) filter.setAttribute(key, String(value));
+  const image = svgElement("feImage", { ...box, preserveAspectRatio: "none", result: "field", href: field.href });
+  image.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", field.href);
+  filter.replaceChildren(
+    image,
+    svgElement("feDisplacementMap", {
+      in: "SourceGraphic", in2: "field", scale: field.scale,
+      xChannelSelector: "R", yChannelSelector: "G", result: "bent",
+    }),
+    svgElement("feColorMatrix", {
+      in: "field", type: "matrix", values: "0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0", result: "rim",
+    }),
+    svgElement("feGaussianBlur", { in: "bent", stdDeviation: field.blur, result: "soft" }),
+    svgElement("feComposite", { in: "soft", in2: "rim", operator: "in", result: "frosted" }),
+    svgElement("feComposite", { in: "bent", in2: "rim", operator: "out", result: "sharp" }),
+    svgElement("feComposite", { in: "frosted", in2: "sharp", operator: "arithmetic", k2: 1, k3: 1 }),
+  );
+}
+
+function measureLens(state) {
+  const { nav, links, copies } = state;
+  const box = nav.getBoundingClientRect();
+  if (!box.width || !box.height) {
+    state.rects = null;
+    return false;
+  }
+  const firstLayout = !state.rects;
+  // Everything below is in the bar's own pixels, so a scaled or zoomed bar still lines up.
+  const scale = box.width / nav.offsetWidth || 1;
+  state.scale = scale;
+  state.left = box.left + nav.clientLeft * scale;
+  state.top = box.top + nav.clientTop * scale;
+  state.rects = links.map((link) => {
+    const rect = link.getBoundingClientRect();
+    return {
+      x: (rect.left - state.left) / scale, y: (rect.top - state.top) / scale,
+      w: rect.width / scale, h: rect.height / scale,
+    };
+  });
+  const [first, second] = state.rects;
+  state.axis = Math.abs(second.y - first.y) > Math.abs(second.x - first.x) ? "y" : "x";
+  state.rects.forEach((rect, index) => {
+    Object.assign(copies[index].style, {
+      left: rect.x + "px", top: rect.y + "px", width: rect.w + "px", height: rect.h + "px",
+    });
+    links[index].style.setProperty("--link-x", rect.x + "px");
+    links[index].style.setProperty("--link-y", rect.y + "px");
+  });
+  nav.style.setProperty("--lens-w", first.w + "px");
+  nav.style.setProperty("--lens-h", first.h + "px");
+  const fieldKey = [state.axis, Math.round(first.w), Math.round(first.h)].join();
+  if (fieldKey !== state.fieldKey) {
+    state.fieldKey = fieldKey;
+    const [scaleX, scaleY] = liftScale(state, first.w, first.h);
+    setLensFilter(state.filter, lensField(first.w, first.h, scaleX, scaleY));
+    // The hole the lens makes in the real labels: the pill it makes on screen when held, stretched
+    // along with it.
+    const w = first.w * scaleX;
+    const h = first.h * scaleY;
+    const [width, height, round] = [w, h, Math.min(w, h) / 2].map((value) => value.toFixed(2));
+    const hole = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 " + width + " " + height + "' preserveAspectRatio='none'>" +
+      "<rect width='" + width + "' height='" + height + "' rx='" + round + "'/></svg>";
+    nav.style.setProperty("--lens-hole", "url(\"data:image/svg+xml," + encodeURIComponent(hole) + "\")");
+  }
+  if (firstLayout) {
+    // A bar that has just appeared starts on its page instead of sliding in from the corner.
+    nav.classList.add("lens-instant");
+    requestAnimationFrame(() => requestAnimationFrame(() => nav.classList.remove("lens-instant")));
+  }
+  return true;
+}
+
+function setLensPosition(state, x, y) {
+  state.nav.style.setProperty("--lens-x", x + "px");
+  state.nav.style.setProperty("--lens-y", y + "px");
+}
+
+function restLens(state) {
+  if (state.drag || (!state.rects && !measureLens(state))) return;
+  const index = Math.max(0, state.links.findIndex((link) => link.hasAttribute("aria-current")));
+  setLensPosition(state, state.rects[index].x, state.rects[index].y);
+}
+
+// Lifted, the lens grows and magnifies; stretch pulls it longer along the bar while it moves fast.
+function liftLens(state, stretch) {
+  state.nav.style.setProperty("--lens-lift", "1");
+  if (reduceMotion.matches) return;
+  const { w, h } = state.rects[0];
+  const [liftX, liftY] = liftScale(state, w, h);
+  const thin = Math.sqrt(stretch);
+  const [sx, sy] = state.axis === "x" ? [liftX * stretch, liftY / thin] : [liftX / thin, liftY * stretch];
+  const { nav } = state;
+  nav.style.setProperty("--lens-sx", sx.toFixed(4));
+  nav.style.setProperty("--lens-sy", sy.toFixed(4));
+}
+
+function followLens(state, event) {
+  const { nav, rects, axis, drag } = state;
+  const size = axis === "x" ? rects[0].w : rects[0].h;
+  const pointerX = (event.clientX - state.left) / state.scale;
+  const pointerY = (event.clientY - state.top) / state.scale;
+  const pointer = axis === "x" ? pointerX : pointerY;
+  const position = Math.min(Math.max(pointer - size / 2, rects[0][axis]), rects.at(-1)[axis]);
+  let target = 0;
+  rects.forEach((rect, index) => {
+    if (Math.abs(rect[axis] - position) < Math.abs(rects[target][axis] - position)) target = index;
+  });
+  drag.target = target;
+  const x = axis === "x" ? position : rects[0].x;
+  const y = axis === "x" ? rects[0].y : position;
+  setLensPosition(state, x, y);
+  nav.style.setProperty("--lens-glare-x", ((pointerX - x) / rects[0].w * 100).toFixed(1) + "%");
+  nav.style.setProperty("--lens-glare-y", ((pointerY - y) / rects[0].h * 100).toFixed(1) + "%");
+  if (drag.time !== undefined) {
+    const speed = (position - drag.position) / Math.max(event.timeStamp - drag.time, 1);
+    drag.speed = drag.speed * 0.5 + speed * 0.5;
+  }
+  drag.time = event.timeStamp;
+  drag.position = position;
+  liftLens(state, 1 + Math.min(Math.abs(drag.speed) * 0.25, 0.18));
+  clearTimeout(state.relax);
+  state.relax = setTimeout(() => {
+    if (!state.drag) return;
+    state.drag.speed = 0;
+    liftLens(state, 1);
+  }, 100);
+}
+
+function endLens(state, commit) {
+  const { nav, drag } = state;
+  if (!drag) return;
+  state.drag = null;
+  clearTimeout(state.relax);
+  if (nav.hasPointerCapture(drag.pointerId)) nav.releasePointerCapture(drag.pointerId);
+  nav.classList.remove("is-pressed", "is-dragging");
+  for (const name of liftProperties) nav.style.removeProperty(name);
+  // Once the lens has shrunk back into the well, the real labels take over again.
+  state.settle = setTimeout(() => nav.classList.remove("is-lensing"), motionToken("spatial").duration + 60);
+  const view = views[drag.target];
+  if (commit) {
+    // The browser may still send a click for this press; it would open a page a second time.
+    lensClickGuardUntil = performance.now() + 600;
+    // Sliding away and back onto the open page leaves it as it was; a plain tap on it still returns to the top.
+    if (!(drag.moved && view === activeView)) {
+      openView(view);
+      return;
+    }
+  }
+  restLens(state);
+}
+
+function createLens(nav, links) {
+  const make = (className) => {
+    const element = document.createElement("span");
+    element.className = className;
+    return element;
+  };
+  const well = make("nav-well");
+  well.setAttribute("aria-hidden", "true");
+  const lens = make("nav-lens");
+  lens.setAttribute("aria-hidden", "true");
+  const view = make("nav-lens-view");
+  const zoom = make("nav-lens-zoom");
+  const row = make("nav-lens-row");
+  const copies = links.map((link) => {
+    const copy = make("nav-lens-copy");
+    copy.textContent = link.textContent;
+    return copy;
+  });
+  row.append(...copies);
+  zoom.append(row);
+  view.append(zoom);
+  lens.append(view);
+  nav.prepend(well, lens);
+  const filter = svgElement("filter", { id: "nav-lens-" + lensNavs.length });
+  lensDefs.append(filter);
+  nav.style.setProperty("--lens-filter", "url(#" + filter.id + ")");
+  nav.classList.add("has-lens");
+  const state = {
+    nav, links, lens, copies, filter, rects: null, axis: "x", fieldKey: "", drag: null, relax: 0, settle: 0,
+  };
+
+  nav.addEventListener("pointerdown", (event) => {
+    if (state.drag || !event.isPrimary || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (!measureLens(state)) return;
+    const start = state.axis === "x" ? event.clientX : event.clientY;
+    state.drag = { pointerId: event.pointerId, start, moved: false, target: 0, speed: 0 };
+    try {
+      nav.setPointerCapture(event.pointerId);
+    } catch {
+      // A pointer that is already gone can't be captured; the press still has to start and end cleanly.
+    }
+    clearTimeout(state.settle);
+    nav.classList.add("is-pressed", "is-lensing");
+    followLens(state, event);
+  });
+  nav.addEventListener("pointermove", (event) => {
+    const { drag } = state;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const coordinate = state.axis === "x" ? event.clientX : event.clientY;
+    if (!drag.moved && Math.abs(coordinate - drag.start) > 3) {
+      drag.moved = true;
+      nav.classList.add("is-dragging");
+    }
+    followLens(state, event);
+  });
+  nav.addEventListener("pointerup", (event) => {
+    if (state.drag && event.pointerId === state.drag.pointerId) endLens(state, true);
+  });
+  nav.addEventListener("pointercancel", () => endLens(state, false));
+  nav.addEventListener("lostpointercapture", () => endLens(state, false));
+  nav.addEventListener("dragstart", (event) => event.preventDefault());
+  // A long press would otherwise open the link menu in the middle of a slide.
+  nav.addEventListener("contextmenu", (event) => {
+    if (state.drag) event.preventDefault();
+  });
+  // Keyboard activation sends a click with detail 0, which always goes through.
+  nav.addEventListener("click", (event) => {
+    if (event.detail === 0 || performance.now() > lensClickGuardUntil) return;
+    lensClickGuardUntil = 0;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+  new ResizeObserver(() => {
+    if (measureLens(state)) restLens(state);
+  }).observe(nav);
+  lensNavs.push(state);
+}
+
+createLens(navigation, views.map((view) => view.link));
+createLens(bottomNavigation, views.map((view) => view.mobileLink));
+
 wideLayout.addEventListener("change", () => {
+  for (const state of lensNavs) endLens(state, false);
   const previousNavigation = wideLayout.matches ? bottomNavigation : navigation;
   if (previousNavigation.contains(document.activeElement)) {
     const link = wideLayout.matches ? activeView.link : activeView.mobileLink;
