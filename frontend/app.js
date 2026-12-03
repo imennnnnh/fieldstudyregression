@@ -328,7 +328,8 @@ function formatCounts(counts) {
   const total = counts.total_balls === undefined ? "" : "共 " + number.format(counts.total_balls) + " 球位，";
   const training = counts.training_balls === undefined ? "" :
     "。納入迴歸 " + number.format(counts.training_balls) + " 球，涵蓋 " +
-    number.format(counts.training_groups) + " 組四參數";
+    number.format(counts.training_groups) + " 組四參數" +
+    (counts.outlier_balls ? "，其中 " + number.format(counts.outlier_balls) + " 顆離群球不當教材" : "");
   return total + outcomes + training;
 }
 
@@ -658,9 +659,11 @@ function renderFoldGuide(split) {
   byId("split-method").textContent = "切分方法 " + split.method +
     (split.fallback_reason ? "。改用 GroupKFold 的原因為" + split.fallback_reason : "");
   byId("split-warning").textContent = split.warnings.length ? "分層切分警告／" + split.warnings.join("／") : "";
-  renderTable("fold-summary", "各折資料量", ["折別", "訓練球數", "訓練組數", "驗證球數", "驗證組數"],
+  renderTable("fold-summary", "各折資料量",
+    ["折別", "訓練球數", "實際當教材", "訓練組數", "驗證球數", "驗證組數"],
     Object.entries(split.folds).map(([fold, counts]) => [fold, ...[
-      counts.training_balls, counts.training_groups, counts.validation_balls, counts.validation_groups,
+      counts.training_balls, counts.fitted_balls ?? counts.training_balls, counts.training_groups,
+      counts.validation_balls, counts.validation_groups,
     ].map(number.format)]),
   );
 }

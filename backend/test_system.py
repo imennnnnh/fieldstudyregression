@@ -17,7 +17,7 @@ from .excel_loader import EXCEL_HEADERS, DataError, ExcelSource, parse_integer, 
 from .storage import PublishedRun, read_json, write_json
 from .training import (
     TrainingError, engineer, evaluate, landing_errors, make_folds, make_model, make_validity_model,
-    single_threaded, summarize_validity, train, train_validity, valid_probability,
+    outlier_mask, single_threaded, summarize_validity, train, train_validity, valid_probability,
 )
 
 
@@ -126,6 +126,27 @@ class ModelTests(unittest.TestCase):
             seen.extend(validation.tolist())
         self.assertEqual(sorted(seen), list(range(len(features))))
         return meta
+
+    def test_outlier_mask_drops_disconnected_balls_per_axis(self):
+        """同組五球 X、Y 分開看，不和多數「連在一起」的球才算離群；平手或球太少不剔除。"""
+        cases = [
+            # X 的 1 和其他球隔一格以上 → 離群；3、4 相鄰算連在一起。
+            ([(3, 2), (4, 2), (4, 2), (3, 2), (1, 2)], [False, False, False, False, True]),
+            # Y 的 5 與多數群斷開 → 離群；X 都連在一起。
+            ([(2, 1), (2, 2), (3, 1), (2, 2), (2, 5)], [False, False, False, False, True]),
+            # 2 對 2 平手，無法判斷誰才正常 → 不剔除。
+            ([(1, 3), (1, 3), (4, 3), (4, 3)], [False] * 4),
+            # 只有兩顆球 → 不判斷。
+            ([(1, 1), (5, 5)], [False, False]),
+        ]
+        for landings, expected in cases:
+            with self.subTest(landings=landings):
+                coordinates = np.asarray(landings)
+                groups = np.zeros(len(landings), dtype=int)
+                self.assertEqual(outlier_mask(coordinates, groups).tolist(), expected)
+        # 不同組各自判斷，不會互相影響。
+        coordinates = np.asarray([(1, 1)] * 3 + [(5, 5)] * 3)
+        self.assertFalse(outlier_mask(coordinates, np.asarray([0, 0, 0, 1, 1, 1])).any())
 
     def test_stratified_fold_keeps_sparse_warning(self):
         split = self.splits_for(10, 1)
@@ -577,6 +598,9 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((status, report["run_id"]), (200, run_id))
                 self.assertEqual(report["data"]["training_balls"], 180)
                 self.assertEqual(report["data"]["training_groups"], 15)
+                self.assertIsInstance(report["data"]["outlier_balls"], int)
+                for counts in report["split"]["folds"].values():
+                    self.assertLessEqual(counts["fitted_balls"], counts["training_balls"])
                 keys = ("total_balls", "valid_balls", "invalid_balls", "missing_balls")
                 self.assertEqual([report["data"][key] for key in keys], [300, 180, 60, 60])
                 self.assertEqual(report["report_version"], 3)

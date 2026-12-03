@@ -44,6 +44,41 @@ def is_valid(landing):
     return all(1 <= coordinate <= 5 for coordinate in landing)
 
 
+# 同一組四參數至少要有幾顆有效球，才判斷離群球；球太少時無從比較。
+OUTLIER_MIN_BALLS = 3
+
+
+def contiguous_runs(values):
+    """把整數座標排序後切成「連在一起」的群：相鄰兩值差 1 格以內算同一群。"""
+    order = sorted(range(len(values)), key=values.__getitem__)
+    runs = [[order[0]]]
+    for previous, current in zip(order, order[1:]):
+        if values[current] - values[previous] > 1:
+            runs.append([])
+        runs[-1].append(current)
+    return runs
+
+
+def outlier_mask(coordinates, groups):
+    """標出離群球：同組四參數的有效球，X、Y 分開看，不在最大「連在一起」群的球即離群。
+
+    最大群不唯一（例如兩顆在 1、兩顆在 4）時無法判斷誰才是正常落點，該軸不剔除。
+    只用來清理訓練資料；評估仍以全部有效球計分，成績反映發球機的真實表現。
+    """
+    outliers = np.zeros(len(coordinates), dtype=bool)
+    for group in np.unique(groups):
+        members = np.flatnonzero(groups == group)
+        if members.size < OUTLIER_MIN_BALLS:
+            continue
+        for column in range(2):
+            runs = contiguous_runs(coordinates[members, column].tolist())
+            sizes = sorted(map(len, runs), reverse=True)
+            if len(runs) > 1 and sizes[0] > sizes[1]:
+                largest = max(runs, key=len)
+                outliers[np.delete(members, largest)] = True
+    return outliers
+
+
 def make_folds(features, coordinates):
     settings, groups = np.unique(features, axis=0, return_inverse=True)
     groups = groups.ravel()
@@ -376,9 +411,16 @@ def train(balls, counts, run_id, progress):
 
     features = np.asarray([ball.parameters for ball in balls], dtype=int)
     coordinates = np.asarray([ball.landing for ball in balls], dtype=int)
+    _, groups = np.unique(features, axis=0, return_inverse=True)
+    outliers = outlier_mask(coordinates, groups.ravel())
+    counts["outlier_balls"] = int(outliers.sum())
     summary = summarize_data(balls, features, coordinates)
-    progress("splitting", "建立 A～E 五折")
+    progress("splitting", "建立 A～E 五折", counts=counts)
     folds, split = make_folds(features, coordinates)
+    # 離群球不當教材，但仍留在驗證集計分。
+    folds = [(training[~outliers[training]], validation) for training, validation in folds]
+    for (training, _), fold in zip(folds, FOLDS, strict=True):
+        split["folds"][fold]["fitted_balls"] = len(training)
 
     baseline_names = ("baseline_x", "baseline_y")
     scores = {name: {} for name in (*CANDIDATES, *baseline_names)}
@@ -419,19 +461,25 @@ def train(balls, counts, run_id, progress):
         for axis in "xy"
     }
     records = [
-        validation_record(
-            ball, fold_by_id[ball.ball_id],
-            {name: by_id[ball.ball_id] for name, by_id in predictions.items()},
-            winners,
-        )
-        for ball in balls
+        {
+            **validation_record(
+                ball, fold_by_id[ball.ball_id],
+                {name: by_id[ball.ball_id] for name, by_id in predictions.items()},
+                winners,
+            ),
+            "outlier": int(outlier),
+        }
+        for ball, outlier in zip(balls, outliers, strict=True)
     ]
 
     models = {}
+    kept = ~outliers
     for column, axis in enumerate("xy"):
         winner = winners[axis]
         progress("refitting", f"重訓 {axis.upper()} 軸 {winner}", completed=column, total=2)
-        models[axis] = single_threaded(make_model(CANDIDATES[winner][0]).fit(features, coordinates[:, column]))
+        models[axis] = single_threaded(
+            make_model(CANDIDATES[winner][0]).fit(features[kept], coordinates[kept, column])
+        )
     validity_model, validity = train_validity(all_balls, progress)
     if validity_model is not None:
         models["valid"] = validity_model
