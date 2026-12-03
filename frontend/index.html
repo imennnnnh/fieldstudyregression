@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>桌球發球機落點預測</title>
-  <link rel="stylesheet" href="/static/styles.css?v=98">
-  <script src="/static/app.js?v=37" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=99">
+  <script src="/static/app.js?v=38" defer></script>
 </head>
 <body>
   <div id="page-start" aria-hidden="true"></div>
@@ -138,16 +138,16 @@
                 </div>
               </dl>
               <table id="landing-grid" aria-labelledby="landing-heatmap-heading" aria-describedby="landing-heatmap-note">
-                <colgroup><col class="landing-heatmap-y"></colgroup>
+                <colgroup><col class="landing-heatmap-x"></colgroup>
                 <thead>
-                  <tr aria-hidden="true"><td></td><td colspan="5">X 軸</td></tr>
+                  <tr aria-hidden="true"><td></td><td colspan="5">Y 軸</td></tr>
                   <tr>
-                    <td>Y 軸</td>
-                    <th scope="col" aria-label="X 軸第 1 格">1</th>
-                    <th scope="col" aria-label="X 軸第 2 格">2</th>
-                    <th scope="col" aria-label="X 軸第 3 格">3</th>
-                    <th scope="col" aria-label="X 軸第 4 格">4</th>
-                    <th scope="col" aria-label="X 軸第 5 格">5</th>
+                    <td>X 軸</td>
+                    <th scope="col" aria-label="Y 軸第 1 格">1</th>
+                    <th scope="col" aria-label="Y 軸第 2 格">2</th>
+                    <th scope="col" aria-label="Y 軸第 3 格">3</th>
+                    <th scope="col" aria-label="Y 軸第 4 格">4</th>
+                    <th scope="col" aria-label="Y 軸第 5 格">5</th>
                   </tr>
                 </thead>
                 <tbody></tbody>
@@ -160,7 +160,7 @@
                   <span id="landing-heatmap-maximum"></span>
                 </div>
               </div>
-              <p class="report-meta" id="landing-heatmap-note">組設定：落在該格的四參數組合數</p>
+              <p class="report-meta" id="landing-heatmap-note">Player A 視角，和落點預測熱圖同方向：X 往下增加，Y 往右增加。組設定：落在該格的四參數組合數</p>
             </figure>
             <p id="unobserved-cells" class="report-meta"></p>
             <p id="coverage-warning" class="note"></p>
@@ -208,7 +208,8 @@
                     <div data-model="RFx"><dt>Random Forest</dt><dd></dd></div>
                     <div data-model="ETx"><dt>Extra Trees</dt><dd></dd></div>
                     <div data-model="HGBx"><dt>梯度提升樹</dt><dd></dd></div>
-                    <div data-model="ENSx"><dt>三模型平均</dt><dd></dd></div>
+                    <div data-model="MLPx"><dt>神經網路 MLP</dt><dd></dd></div>
+                    <div data-model="ENSx"><dt>模型平均</dt><dd></dd></div>
                   </dl>
                 </section>
                 <section class="model-result" data-axis="y" aria-labelledby="model-result-y-heading">
@@ -218,7 +219,8 @@
                     <div data-model="RFy"><dt>Random Forest</dt><dd></dd></div>
                     <div data-model="ETy"><dt>Extra Trees</dt><dd></dd></div>
                     <div data-model="HGBy"><dt>梯度提升樹</dt><dd></dd></div>
-                    <div data-model="ENSy"><dt>三模型平均</dt><dd></dd></div>
+                    <div data-model="MLPy"><dt>神經網路 MLP</dt><dd></dd></div>
+                    <div data-model="ENSy"><dt>模型平均</dt><dd></dd></div>
                   </dl>
                 </section>
               </div>
@@ -354,6 +356,8 @@
             <p class="result-label" id="prediction-label">界內落點估計</p>
             <p id="prediction-status">等待訓練迴歸模型</p>
             <p id="prediction-validity" class="prediction-validity" hidden></p>
+            <p id="prediction-measured" class="prediction-note" hidden></p>
+            <p id="prediction-reliability" class="prediction-note" hidden></p>
           </div>
         </section>
 

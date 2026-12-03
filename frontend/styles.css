@@ -640,6 +640,7 @@ progress { display: block; inline-size: 100%; block-size: 0.55rem; margin: 0; ac
 }
 
 .prediction-validity { color: var(--text); font-weight: 600; }
+.prediction-note { color: var(--muted); font-size: 0.875rem; }
 
 /* 有效球機率很低：整塊改成提醒色，座標退成次要資訊。 */
 #prediction-result[data-validity="unlikely"] { background-color: var(--notice-bg); }
@@ -1119,7 +1120,7 @@ thead th { font-size: 0.875rem; font-weight: 600; }
   border-spacing: clamp(3px, 0.5vw + 1px, 7px);
 }
 
-.landing-heatmap-y { inline-size: clamp(1.5rem, 5cqi, 3rem); }
+.landing-heatmap-x { inline-size: clamp(1.5rem, 5cqi, 3rem); }
 #landing-grid thead { background: transparent; }
 
 #landing-grid :is(th, td) {
@@ -1168,7 +1169,7 @@ thead th { font-size: 0.875rem; font-weight: 600; }
 .landing-heatmap-scale.is-empty .landing-heatmap-gradient { background: var(--control); }
 
 @container (max-width: 18rem) {
-  .landing-heatmap-y { inline-size: 1.15rem; }
+  .landing-heatmap-x { inline-size: 1.15rem; }
   #landing-grid { border-spacing: 2px 4px; }
   #landing-grid tbody td span { word-spacing: -0.16em; }
 }

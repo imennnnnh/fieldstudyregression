@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from collections import Counter
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path, PureWindowsPath
@@ -282,12 +283,34 @@ async def evaluate_model(request):
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
+def reliability(report, measured):
+    """依這組參數有沒有實測過，回傳同類預測過去的命中率，讓使用者知道這個預測能信幾分。"""
+    if measured:
+        return report.get("seen_evaluation")
+    evaluation, hits = report.get("evaluation"), report.get("validation_hits")
+    if not evaluation or not hits:
+        return None
+    balls = evaluation["balls"]
+    return {
+        "balls": balls,
+        "same_cell": hits["same_cell"] / balls,
+        "within_one": hits["within_one"] / balls,
+        "mean_distance": evaluation["mean_distance"],
+    }
+
+
 def predict(published, parameters):
-    """以正式 X、Y 模型產生單球預測；有有效球機率模型時一併回報機率。"""
+    """以正式 X、Y 模型產生單球預測；附上有效球機率、這組參數的實測落點及預測可信度。"""
     x, y = (float(published.models[axis].predict([parameters])[0]) for axis in "xy")
     validity_model = published.models.get("valid")
     probability = None if validity_model is None else float(valid_probability(validity_model, [parameters])[0])
-    return {"run_id": published.run_id, "x": x, "y": y, "valid_probability": probability}
+    landings = published.measured.get(parameters, [])
+    cells = Counter(landings).most_common()
+    return {
+        "run_id": published.run_id, "x": x, "y": y, "valid_probability": probability,
+        "measured": [{"x": cell[0], "y": cell[1], "balls": balls} for cell, balls in cells],
+        "reliability": reliability(published.report, bool(landings)),
+    }
 
 
 async def predict_landing(request):

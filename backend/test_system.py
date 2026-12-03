@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ from openpyxl import Workbook
 
 from .app import create_app
 from .excel_loader import EXCEL_HEADERS, DataError, ExcelSource, parse_integer, read_excel
-from .storage import PublishedRun, read_json, write_json
+from .storage import KEEP_RUNS, PublishedRun, prune_old_runs, read_json, write_json
 from .training import (
     TrainingError, engineer, evaluate, landing_errors, make_folds, make_model, make_validity_model,
     outlier_mask, single_threaded, summarize_validity, train, train_validity, valid_probability,
@@ -148,6 +149,23 @@ class ModelTests(unittest.TestCase):
         coordinates = np.asarray([(1, 1)] * 3 + [(5, 5)] * 3)
         self.assertFalse(outlier_mask(coordinates, np.asarray([0, 0, 0, 1, 1, 1])).any())
 
+    def test_prune_old_runs_keeps_recent_and_current(self):
+        """只留最近幾份模型資料夾；正式模型即使最舊也不刪，非 run_id 的資料夾不動。"""
+        RUNTIME.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=RUNTIME) as directory:
+            artifacts = Path(directory)
+            runs = [str(uuid4()) for _ in range(KEEP_RUNS + 2)]
+            for age, run_id in enumerate(runs):
+                (artifacts / run_id).mkdir()
+                stamp = 1_000_000 + age
+                os.utime(artifacts / run_id, (stamp, stamp))
+            (artifacts / ".staging-x").mkdir()
+            (artifacts / "latest_success.json").write_text("{}", encoding="utf-8")
+            current = runs[0]  # 最舊的那份是正式模型
+            prune_old_runs(artifacts, current)
+            kept = {path.name for path in artifacts.iterdir()}
+            self.assertEqual(kept, {current, *runs[-(KEEP_RUNS - 1):], ".staging-x", "latest_success.json"})
+
     def test_stratified_fold_keeps_sparse_warning(self):
         split = self.splits_for(10, 1)
         self.assertEqual(split["method"], "StratifiedGroupKFold")
@@ -220,7 +238,12 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual(estimator.get_params()[key], value)
         ensemble = make_model("ENS").named_steps["model"]
         self.assertEqual(type(ensemble).__name__, "VotingRegressor")
-        self.assertEqual([name for name, _ in ensemble.estimators], ["RF", "ET", "HGB"])
+        self.assertEqual([name for name, _ in ensemble.estimators], ["RF", "ET", "HGB", "MLP"])
+        mlp = make_model("MLP").named_steps["model"].named_steps["mlp"]
+        self.assertEqual(type(mlp).__name__, "AdaptiveMLP")
+        self.assertEqual(
+            (mlp.hidden_layer_sizes, mlp.early_stopping, mlp.random_state), ((64, 64), True, 42),
+        )
 
     def test_spin_is_treated_as_a_dial(self):
         """旋球 01 在圓盤頂端、16 在側邊、31 在底部，59 與 01 相鄰。"""
@@ -236,7 +259,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.n_features_in_, 4)
 
     def test_saved_models_predict_single_threaded(self):
-        """正式模型存檔前改為單執行緒，個別模型與三模型平均都要生效。"""
+        """正式模型存檔前改為單執行緒，個別模型與模型平均都要生效。"""
         features, target = [[n, 5, n, 10] for n in range(1, 13)], range(12)
         for algorithm in ("RF", "ET", "ENS"):
             estimator = single_threaded(make_model(algorithm).fit(features, target)).named_steps["model"]
@@ -269,7 +292,7 @@ class ModelTests(unittest.TestCase):
         ):
             _, records, report = train(balls, counts, "test", lambda *args, **kwargs: None)
         self.assertEqual(report["winners"], {"x": "RFx", "y": "RFy"})
-        self.assertEqual([count for count, _ in fitted], [4] * 30 + [5, 5])
+        self.assertEqual([count for count, _ in fitted], [4] * 40 + [5, 5])
         self.assertEqual(report["selection"]["RFx"], report["selection"]["baseline_x"])
         self.assertEqual(report["selection"]["ENSx"], report["selection"]["baseline_x"])
         self.assertEqual(report["selection"]["RFy"], report["selection"]["baseline_y"])
@@ -413,6 +436,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual((status, prediction), (200, {
                     "run_id": "test-run", "x": 2.6, "y": 4.0, "valid_probability": None,
+                    "measured": [], "reliability": None,
                 }))
                 self.assertEqual((await request(app, "POST", endpoint, **multipart(files * 2)))[0], 400)
 
@@ -517,7 +541,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(status, 202)
                     await app.state.task
                 _, report = await request(app, "GET", "/api/reports/latest")
-                self.assertEqual((report["report_version"], report["run_id"]), (3, new_job["run_id"]))
+                self.assertEqual((report["report_version"], report["run_id"]), (4, new_job["run_id"]))
         restarted = create_app(self.root)
         async with restarted.router.lifespan_context(restarted):
             self.assertEqual(await request(restarted, "GET", "/api/reports/latest"), (200, report))
@@ -603,7 +627,10 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(counts["fitted_balls"], counts["training_balls"])
                 keys = ("total_balls", "valid_balls", "invalid_balls", "missing_balls")
                 self.assertEqual([report["data"][key] for key in keys], [300, 180, 60, 60])
-                self.assertEqual(report["report_version"], 3)
+                self.assertEqual(report["report_version"], 4)
+                seen = report["seen_evaluation"]
+                self.assertEqual(seen["balls"], 180)
+                self.assertTrue(0 <= seen["same_cell"] <= seen["within_one"] <= 1)
                 validity = report["validity"]
                 self.assertTrue(validity["available"])
                 self.assertEqual((validity["balls"], validity["groups"]), (240, 15))
@@ -611,7 +638,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sum(band["valid_balls"] for band in validity["bands"]), 180)
                 self.assertTrue((root / "artifacts" / run_id / "model_valid.joblib").is_file())
                 self.assertEqual(set(report["selection"]), {
-                    *(f"{name}{axis}" for name in ("RF", "ET", "HGB", "ENS") for axis in "xy"),
+                    *(f"{name}{axis}" for name in ("RF", "ET", "HGB", "MLP", "ENS") for axis in "xy"),
                     "baseline_x", "baseline_y",
                 })
                 self.assertEqual(report["evaluation"]["balls"], 180)
@@ -707,6 +734,14 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 status, result = await request(restarted, "POST", "/api/predict", body=input_values)
                 self.assertEqual(
                     (status, set(result), result["run_id"]),
-                    (200, {"run_id", "x", "y", "valid_probability"}, run_id),
+                    (200, {"run_id", "x", "y", "valid_probability", "measured", "reliability"}, run_id),
                 )
+                # (13,2,3,4) 在四份檔案各實測一次：每次 (1,1) 兩球、(2,2) 一球。
+                self.assertEqual(result["measured"], [{"x": 1, "y": 1, "balls": 8}, {"x": 2, "y": 2, "balls": 4}])
+                self.assertEqual(result["reliability"], report["seen_evaluation"])
+                status, unseen = await request(
+                    restarted, "POST", "/api/predict", body=b'{"angle":20,"position":2,"spin":3,"strength":4}',
+                )
+                self.assertEqual((status, unseen["measured"]), (200, []))
+                self.assertEqual(unseen["reliability"]["balls"], report["evaluation"]["balls"])
                 self.assertTrue(0 <= result["valid_probability"] <= 1)

@@ -423,15 +423,16 @@ function renderLandingHeatmap(grid) {
   const body = byId("landing-grid").tBodies[0];
   body.replaceChildren();
 
-  for (const [index, values] of grid.entries()) {
+  // 報表的 grid 以 Y 為列、X 為欄；畫成 Player A 視角（X 往下、Y 往右），和預測熱圖及 docs 的落點位置圖一致。
+  for (let x = 0; x < 5; x++) {
     const row = body.insertRow();
     const heading = document.createElement("th");
     heading.scope = "row";
-    heading.textContent = index + 1;
-    heading.setAttribute("aria-label", `Y 軸第 ${index + 1} 格`);
+    heading.textContent = x + 1;
+    heading.setAttribute("aria-label", `X 軸第 ${x + 1} 格`);
     row.append(heading);
 
-    for (const { balls, groups } of values) {
+    for (const { balls, groups } of grid.map((cells) => cells[x])) {
       const cell = row.insertCell();
       shadeHeatmapCell(cell, maximum ? balls / maximum : 0);
       const ballCount = document.createElement("strong");
@@ -683,7 +684,7 @@ function renderModelSelection(report) {
   }
 
   byId("selection-run").textContent = "訓練批次 " + report.run_id;
-  const algorithms = { RF: "Random Forest", ET: "Extra Trees", HGB: "梯度提升樹", ENS: "三模型平均" };
+  const algorithms = { RF: "Random Forest", ET: "Extra Trees", HGB: "梯度提升樹", MLP: "神經網路 MLP", ENS: "模型平均" };
   const names = { baseline_x: "X 軸基準線（僅供比較）", baseline_y: "Y 軸基準線（僅供比較）" };
   for (const [key, label] of Object.entries(algorithms)) {
     names[key + "x"] = "X 軸 " + label;
@@ -1046,10 +1047,32 @@ function renderPredictionValidity(probability) {
   predictionHeatmap.classList.toggle("is-unlikely", level === "unlikely");
 }
 
+// 這組參數實測過就列出實測落點；可信度取同類預測（測過／沒測過）在訓練資料上的命中率。
+function renderPredictionEvidence(result) {
+  const measured = byId("prediction-measured");
+  const reliability = byId("prediction-reliability");
+  const cells = result?.measured ?? [];
+  const total = cells.reduce((sum, { balls }) => sum + balls, 0);
+  setText(measured, !result ? "" : total
+    ? "這組參數已實測 " + total + " 球：" +
+      cells.map(({ x, y, balls }) => formatLanding(x, y) + " " + balls + " 球").join("、")
+    : "這組參數還沒實測過，落點由附近測過的參數推估");
+  measured.hidden = !result;
+
+  const rate = result?.reliability;
+  setText(reliability, rate
+    ? (total ? "已實測參數" : "未實測參數") + "的預測，同一格命中約 " + Math.round(rate.same_cell * 100) +
+      "%、差一格以內約 " + Math.round(rate.within_one * 100) + "%，平均偏差 " +
+      rate.mean_distance.toFixed(2) + " 格"
+    : "");
+  reliability.hidden = !rate;
+}
+
 function clearPrediction() {
   lastPrediction = null;
   renderPredictionHeatmap(null);
   renderPredictionValidity(null);
+  renderPredictionEvidence(null);
   renderComparison();
 }
 
@@ -1082,6 +1105,7 @@ predictionForm.addEventListener("submit", async (event) => {
     predictionResult.dataset.state = "ready";
     showStatus("prediction-status", formatLanding(result.x.toFixed(2), result.y.toFixed(2)));
     renderPredictionValidity(result.valid_probability);
+    renderPredictionEvidence(result);
     renderPredictionHeatmap(result);
     renderComparison();
   } catch (error) {

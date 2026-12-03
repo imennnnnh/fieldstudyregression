@@ -12,8 +12,9 @@ from sklearn.ensemble import (
 )
 from sklearn.metrics import mean_squared_error, roc_auc_score
 from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
+from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from .excel_loader import PARAMETERS, PARAMETER_KEYS
 
@@ -21,8 +22,9 @@ from .excel_loader import PARAMETERS, PARAMETER_KEYS
 FOLDS = "ABCDE"
 TREE_COUNT = 300
 RANDOM_SEED = 42
-# 個別模型先在五折中各自訓練；ENS 為三者預測平均，不另外訓練。
-BASE_ALGORITHMS = ("RF", "ET", "HGB")
+# 個別模型先在五折中各自訓練；ENS 為四者預測平均，不另外訓練。
+# 樹模型擅長切出落點跳格的邊界，MLP 擅長在測點之間平滑內插，兩類平均比任一類單獨準。
+BASE_ALGORITHMS = ("RF", "ET", "HGB", "MLP")
 ALGORITHMS = (*BASE_ALGORITHMS, "ENS")
 CANDIDATES = {
     f"{algorithm}{axis}": (algorithm, column)
@@ -207,6 +209,21 @@ def engineer(features):
     ))
 
 
+class AdaptiveMLP(MLPRegressor):
+    """和 MLPRegressor 相同；只在資料少到抽不出像樣的驗證集時，暫時關掉 early_stopping。"""
+
+    MIN_VALIDATION_SAMPLES = 10
+
+    def fit(self, X, y, **kwargs):
+        early_stopping = self.early_stopping
+        if early_stopping and len(X) * self.validation_fraction < self.MIN_VALIDATION_SAMPLES:
+            self.early_stopping = False
+        try:
+            return super().fit(X, y, **kwargs)
+        finally:
+            self.early_stopping = early_stopping
+
+
 def make_estimator(algorithm):
     if algorithm == "RF":
         return RandomForestRegressor(
@@ -224,6 +241,15 @@ def make_estimator(algorithm):
             max_iter=400, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=10,
             l2_regularization=1.0, early_stopping=False, random_state=RANDOM_SEED,
         )
+    if algorithm == "MLP":
+        # 神經網路對特徵尺度敏感，先標準化；early_stopping 抽一成資料監看，避免背死訓練資料。
+        return Pipeline([
+            ("scale", StandardScaler()),
+            ("mlp", AdaptiveMLP(
+                hidden_layer_sizes=(64, 64), alpha=1e-3, max_iter=800,
+                early_stopping=True, random_state=RANDOM_SEED,
+            )),
+        ])
     return VotingRegressor([(name, make_estimator(name)) for name in BASE_ALGORITHMS])
 
 
@@ -369,6 +395,31 @@ def evaluate(records, x_key="predicted_x", y_key="predicted_y"):
     return metrics
 
 
+def summarize_hits(records):
+    """命中數換成比例，連同平均偏差，給單球預測說明這類預測大概多準。"""
+    hits = validation_hits(records)
+    balls = len(records)
+    return {
+        "balls": balls,
+        "same_cell": hits["same_cell"] / balls,
+        "within_one": hits["within_one"] / balls,
+        "mean_distance": evaluate(records)["mean_distance"],
+    }
+
+
+def seen_evaluation(models, features, coordinates):
+    """正式模型對「已實測過的四參數」的表現：拿訓練球本身回測，代表輸入測過的參數時有多準。"""
+    predicted = np.column_stack([models[axis].predict(features) for axis in "xy"])
+    return summarize_hits([
+        {
+            "actual_x": int(actual[0]), "actual_y": int(actual[1]),
+            "predicted_x": float(estimate[0]), "predicted_y": float(estimate[1]),
+            **landing_errors(actual, estimate),
+        }
+        for actual, estimate in zip(coordinates, predicted, strict=True)
+    ])
+
+
 def validation_record(ball, fold, predictions, winners):
     x, y = (predictions[winners[axis]] for axis in "xy")
     return {
@@ -484,6 +535,7 @@ def train(balls, counts, run_id, progress):
     if validity_model is not None:
         models["valid"] = validity_model
     return models, records, {
+        "seen_evaluation": seen_evaluation(models, features, coordinates),
         "run_id": run_id,
         "data": counts,
         "data_summary": summary,

@@ -1,7 +1,7 @@
 import csv
 import json
 import shutil
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import file_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -17,8 +17,9 @@ from .excel_loader import PARAMETER_KEYS, ExcelSource
 
 # 版本 2：模型內含旋球角度與交互特徵轉換，候選加入梯度提升樹及三模型平均。
 # 版本 3：另加有效球機率模型。版本 2 仍可載入，只是沒有有效球機率。
-REPORT_VERSION = 3
-SUPPORTED_REPORT_VERSIONS = {2, 3}
+# 版本 4：候選加入 MLP，模型平均改為四者；報表另記已實測參數的命中率。舊版仍可載入。
+REPORT_VERSION = 4
+SUPPORTED_REPORT_VERSIONS = {2, 3, 4}
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,8 @@ class PublishedRun:
     models: dict
     # 訓練用過的四參數組合，獨立測試時用來提醒「這些球模型已經看過」。
     settings: frozenset = frozenset()
+    # 每組四參數實測過的有效落點，單球預測時列出給使用者對照。
+    measured: dict = field(default_factory=dict)
 
     @property
     def run_id(self):
@@ -156,7 +159,11 @@ def load_bundle(directory, run_id):
             raise ValueError("逐折驗證紀錄不完整。")
         rows = list(reader)
         ball_ids = [row["ball_id"] for row in rows]
-        settings = frozenset(tuple(int(row[key]) for key in PARAMETER_KEYS) for row in rows)
+        measured = {}
+        for row in rows:
+            parameters = tuple(int(row[key]) for key in PARAMETER_KEYS)
+            measured.setdefault(parameters, []).append((int(row["actual_x"]), int(row["actual_y"])))
+        settings = frozenset(measured)
         if len(ball_ids) != report["data"]["training_balls"] or len(set(ball_ids)) != len(ball_ids) or not all(ball_ids):
             raise ValueError("逐折驗證紀錄的球數或唯一球號不符。")
     models = {axis: joblib.load(directory / f"model_{axis}.joblib") for axis in "xy"}
@@ -174,7 +181,7 @@ def load_bundle(directory, run_id):
         if model.n_features_in_ != len(PARAMETER_KEYS) or not set(model.classes_) <= {0, 1}:
             raise ValueError("有效球機率模型的輸入參數或類別不符。")
         models["valid"] = model
-    return PublishedRun(report, models, settings)
+    return PublishedRun(report, models, settings, measured)
 
 
 def publish(artifacts, run_id, models, records, report, training_files):
@@ -197,7 +204,26 @@ def publish(artifacts, run_id, models, records, report, training_files):
         bundle.rename(artifacts / run_id)
     # 同一次原子替換提交模型和訓練清單，重啟時兩者會來自同一批次。
     write_json(artifacts / "latest_success.json", with_training_files({"run_id": run_id}, training_files))
+    prune_old_runs(artifacts, run_id)
     return published
+
+
+# 每份模型約 30MB，只保留最近幾份（含正式模型），避免硬碟越用越滿。
+KEEP_RUNS = 3
+
+
+def prune_old_runs(artifacts, current_run_id):
+    """刪除較舊的模型資料夾；只動以 run_id 命名的資料夾，刪不掉時留到下次再試。"""
+    runs = []
+    for path in artifacts.iterdir():
+        try:
+            if path.is_dir() and str(UUID(path.name)) == path.name:
+                runs.append(path)
+        except ValueError:
+            continue
+    runs.sort(key=lambda path: (path.name == current_run_id, path.stat().st_mtime), reverse=True)
+    for path in runs[KEEP_RUNS:]:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def load_latest(artifacts):
