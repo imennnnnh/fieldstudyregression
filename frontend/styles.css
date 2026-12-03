@@ -639,6 +639,19 @@ progress { display: block; inline-size: 100%; block-size: 0.55rem; margin: 0; ac
   font-variant-numeric: tabular-nums;
 }
 
+.prediction-validity { color: var(--text); font-weight: 600; }
+
+/* 有效球機率很低：整塊改成提醒色，座標退成次要資訊。 */
+#prediction-result[data-validity="unlikely"] { background-color: var(--notice-bg); }
+#prediction-result[data-validity="unlikely"] .prediction-validity { color: var(--notice-text); }
+#prediction-result[data-state="ready"][data-validity="unlikely"] #prediction-status { color: var(--muted); }
+
+#prediction-heatmap-grid.is-unlikely .prediction-heatmap-valid {
+  background-color: color-mix(in srgb, var(--control), var(--heatmap-peak) calc(var(--heatmap-strength, 0) * 30%));
+  color: var(--muted);
+}
+#prediction-heatmap-grid.is-unlikely #prediction-heatmap-marker { border-style: dashed; border-color: var(--muted); }
+
 .prediction-heatmap {
   margin: 0;
   padding: clamp(0.625rem, 2.5vw, 1rem);

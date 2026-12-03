@@ -61,6 +61,7 @@ const phases = {
   cross_validation: "五折訓練與驗證",
   evaluating: "選模與整批評估",
   refitting: "正式模型重訓",
+  validity: "有效球機率模型",
   publishing: "保存與發布",
 };
 let trainingActive = false;
@@ -460,7 +461,7 @@ function renderDistribution(summary) {
   setText(byId("unobserved-cells"), unobserved.length
     ? "未觀測格 " + unobserved.map(([x, y]) => formatLanding(x, y)).join("、") : "");
   byId("coverage-warning").textContent = summary.sparse_cells.length
-    ? "以下格子涵蓋少於五組四參數，無法覆蓋全部五折。 " + summary.sparse_cells
+    ? "少於五組參數、無法分到五折的格子：" + summary.sparse_cells
       .map(({ x, y, balls, groups }) => formatLanding(x, y) + " " +
         number.format(balls) + " 球／" + number.format(groups) + " 組").join("、")
     : "";
@@ -562,12 +563,57 @@ function renderHits(list, hits, balls) {
   }
 }
 
+function renderValidity(validity) {
+  const available = Boolean(validity?.available);
+  const unavailable = byId("validity-unavailable");
+  unavailable.hidden = available;
+  byId("validity-content").hidden = !available;
+  setText(unavailable, available ? "" : validity?.reason ?? "這版正式模型沒有有效球機率，重新訓練後才會產生。");
+  if (!available) {
+    setText(byId("validity-count"), "");
+    return;
+  }
+
+  setText(byId("validity-count"), `五折驗證 · ${number.format(validity.balls)} 顆球（含無效球）`);
+  setText(byId("validity-accuracy"), (validity.accuracy * 100).toFixed(1) + "%");
+  setText(byId("validity-baseline"), `一律猜有效只猜對 ${(validity.baseline_accuracy * 100).toFixed(1)}%`);
+
+  const bands = validity.bands.map(({ low, high, balls, valid_balls: valid }) => {
+    const row = document.createElement("li");
+    row.className = "validation-error-series";
+    const label = document.createElement("span");
+    label.textContent = `機率 ${Math.round(low * 100)}–${Math.round(high * 100)}%`;
+    const value = document.createElement("span");
+    value.className = "validation-error-value";
+    value.textContent = balls
+      ? `實際 ${percent(valid, balls)} 有效 · ${number.format(balls)} 球`
+      : "無資料";
+    const track = document.createElement("span");
+    track.className = "axis-chart-track";
+    track.setAttribute("aria-hidden", "true");
+    const bar = document.createElement("span");
+    bar.className = "axis-chart-bar";
+    bar.style.inlineSize = balls ? `${(valid / balls) * 100}%` : "0%";
+    track.append(bar);
+    row.append(label, value, track);
+    return row;
+  });
+  byId("validity-bands").replaceChildren(...bands);
+
+  const optional = (value) => (value == null ? "—" : value.toFixed(4));
+  renderTable("validity-metrics", "有效球機率模型與基準線", ["指標", "有效球機率模型", "基準線（整體有效率）"], [
+    ["正確率（機率 50% 以上算有效）", validity.accuracy.toFixed(4), validity.baseline_accuracy.toFixed(4)],
+    ["Brier 分數（越低越好）", validity.brier.toFixed(4), validity.baseline_brier.toFixed(4)],
+    ["AUC（越接近 1 越好）", optional(validity.auc), "0.5000"],
+  ]);
+}
+
 function renderValidationErrors(evaluation, baseline, hits) {
   const modelDistance = evaluation.mean_distance;
   const baselineDistance = baseline.mean_distance;
   // Round the scale up to a half-grid step and give two zero values a visible scale.
   const maximum = Math.max(0.5, Math.ceil(Math.max(modelDistance, baselineDistance) * 2) / 2);
-  byId("validation-count").textContent = `依五折驗證的 ${number.format(evaluation.balls)} 顆有效球計算，每球同權`;
+  byId("validation-count").textContent = `五折驗證 · ${number.format(evaluation.balls)} 顆有效球`;
   renderHits(byId("validation-hits"), hits, evaluation.balls);
   byId("validation-mean-distance").textContent = modelDistance.toFixed(2);
   byId("validation-x-mae").textContent = `${evaluation.x.mae.toFixed(2)} 格`;
@@ -653,7 +699,6 @@ function renderReport(report) {
   displayedRun = report.run_id;
   updateButtons();
   byId("report-status").hidden = true;
-  byId("report-note").textContent = report.note;
   for (const value of byId("report-counts").querySelectorAll("[data-count]")) {
     const count = report.data[value.dataset.count];
     setText(value, count == null ? "—" : number.format(count));
@@ -663,6 +708,7 @@ function renderReport(report) {
   renderFoldGuide(report.split);
   renderModelSelection(report);
   renderValidationErrors(report.evaluation, report.baseline_evaluation, report.validation_hits);
+  renderValidity(report.validity);
   const summary = byId("training-data-summary");
   const summaryWasHidden = summary.hidden;
   summary.hidden = false;
@@ -684,8 +730,8 @@ function clearTestResult() {
 
 function renderTestReport(result) {
   byId("test-source").textContent =
-    "測試檔案 " + result.filename + "　正式模型批次 " + result.run_id;
-  byId("test-count").textContent = formatCounts(result.counts) + "。以有效球計算誤差，每球同權。";
+    "測試檔案 " + result.filename;
+  byId("test-count").textContent = formatCounts(result.counts);
   const balls = result.evaluation.balls;
   renderHits(byId("test-hits"), result.hits, balls);
   renderTestOverlap(result, balls);
@@ -699,14 +745,13 @@ function renderTestReport(result) {
 function renderTestOverlap(result, balls) {
   const seen = result.seen_balls;
   const unseen = result.unseen;
-  let message = number.format(balls) + " 顆有效球的四參數組合都沒用於訓練，上面就是模型面對新資料的準確率。";
+  let message = "這 " + number.format(balls) + " 顆球的參數都沒訓練過，結果即新資料的準確率";
   if (seen === balls) {
-    message = "注意：這份資料的四參數組合全部已用於訓練，模型等於考自己看過的題目，分數會偏高，" +
-      "不能代表新資料的準確率。請改用尚未上傳訓練的新資料。";
+    message = "這些參數全都訓練過，分數會偏高，請改用沒訓練過的新資料";
   } else if (unseen) {
-    message = "注意：其中 " + number.format(seen) + " 顆球的四參數組合已用於訓練，分數會偏高。只看從未訓練過的 " +
-      number.format(unseen.balls) + " 顆球：兩個都猜中格子 " + percent(unseen.same_cell, unseen.balls) +
-      "、距離不超過 1 格 " + percent(unseen.within_one, unseen.balls) + "，這組才代表新資料的準確率。";
+    message = number.format(seen) + " 顆球的參數訓練過，分數偏高。只看沒訓練過的 " +
+      number.format(unseen.balls) + " 顆：猜中格子 " + percent(unseen.same_cell, unseen.balls) +
+      "、誤差 1 格以內 " + percent(unseen.within_one, unseen.balls);
   }
   const element = byId("test-overlap");
   setText(element, message);
@@ -868,20 +913,19 @@ byId("test-form").addEventListener("submit", async (event) => {
 });
 
 function comparisonMessage() {
-  if (!lastPrediction) return "完成單球預測後即可比對。";
-  if (measuredStatus.value === "unfilled") return "選擇實測結果即可比對。";
+  if (!lastPrediction) return "預測後即可比對";
+  if (measuredStatus.value === "unfilled") return "選擇實測結果後比對";
 
-  if (measuredStatus.value === "invalid") return "實測為無效球，無座標可比對";
+  if (measuredStatus.value === "invalid") return "無效球沒有座標可比對";
   if (!measuredX.validity.valid || !measuredY.validity.valid) {
-    return "請輸入 1–5 的整數座標。";
+    return "請輸入 1–5 的整數座標";
   }
   const x = measuredX.valueAsNumber;
   const y = measuredY.valueAsNumber;
   const dx = lastPrediction.x - x;
   const dy = lastPrediction.y - y;
-  return "實測 " + formatLanding(x, y) + " · X 軸絕對誤差 " + Math.abs(dx).toFixed(3) +
-    " 格、Y 軸絕對誤差 " + Math.abs(dy).toFixed(3) +
-    " 格、雙軸距離 " + Math.hypot(dx, dy).toFixed(3) + " 格";
+  return "實測 " + formatLanding(x, y) + " · 差 " + Math.hypot(dx, dy).toFixed(2) +
+    " 格（X " + Math.abs(dx).toFixed(2) + "、Y " + Math.abs(dy).toFixed(2) + "）";
 }
 
 function renderComparison() {
@@ -976,9 +1020,33 @@ function renderPredictionHeatmap(prediction) {
   }
 }
 
+// 有效球機率低於此值時視為「極可能無效」，落點只當參考；介於兩者之間只提醒。
+const UNLIKELY_VALID = 0.2;
+const UNCERTAIN_VALID = 0.5;
+
+function validityLevel(probability) {
+  if (probability == null) return null;
+  if (probability < UNLIKELY_VALID) return "unlikely";
+  return probability < UNCERTAIN_VALID ? "uncertain" : "likely";
+}
+
+function renderPredictionValidity(probability) {
+  const level = validityLevel(probability);
+  const line = byId("prediction-validity");
+  const rate = level ? `有效球機率 ${Math.round(probability * 100)}%` : "";
+  const notes = { unlikely: " · 極可能無效球", uncertain: " · 可能無效球", likely: "" };
+  setText(line, level ? rate + notes[level] : "");
+  line.hidden = !level;
+  if (level) predictionResult.dataset.validity = level;
+  else delete predictionResult.dataset.validity;
+  setText(byId("prediction-label"), level === "unlikely" ? "落點估計（僅供參考）" : "界內落點估計");
+  predictionHeatmap.classList.toggle("is-unlikely", level === "unlikely");
+}
+
 function clearPrediction() {
   lastPrediction = null;
   renderPredictionHeatmap(null);
+  renderPredictionValidity(null);
   renderComparison();
 }
 
@@ -1010,6 +1078,7 @@ predictionForm.addEventListener("submit", async (event) => {
     lastPrediction = result;
     predictionResult.dataset.state = "ready";
     showStatus("prediction-status", formatLanding(result.x.toFixed(2), result.y.toFixed(2)));
+    renderPredictionValidity(result.valid_probability);
     renderPredictionHeatmap(result);
     renderComparison();
   } catch (error) {

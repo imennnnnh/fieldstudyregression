@@ -22,7 +22,7 @@ from .storage import (
     clear_training_files, load_latest, load_training_files, publish, read_json,
     stage_training_files, write_json,
 )
-from .training import TrainingError, train
+from .training import TrainingError, train, valid_probability
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -119,7 +119,8 @@ async def http_error(_request, error):
 
 async def homepage(_request):
     """提供桌球落點預測系統的前端頁面。"""
-    return FileResponse(FRONTEND / "index.html")
+    # 首頁每次都向伺服器確認，前端更新後瀏覽器才會拿到新的 ?v= 版本號，不會沿用舊的 app.js。
+    return FileResponse(FRONTEND / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 def job_payload(state):
@@ -282,9 +283,11 @@ async def evaluate_model(request):
 
 
 def predict(published, parameters):
-    """以正式 X、Y 模型產生單球預測。"""
+    """以正式 X、Y 模型產生單球預測；有有效球機率模型時一併回報機率。"""
     x, y = (float(published.models[axis].predict([parameters])[0]) for axis in "xy")
-    return {"run_id": published.run_id, "x": x, "y": y}
+    validity_model = published.models.get("valid")
+    probability = None if validity_model is None else float(valid_probability(validity_model, [parameters])[0])
+    return {"run_id": published.run_id, "x": x, "y": y, "valid_probability": probability}
 
 
 async def predict_landing(request):

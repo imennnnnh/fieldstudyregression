@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>桌球發球機落點預測</title>
-  <link rel="stylesheet" href="/static/styles.css?v=96">
-  <script src="/static/app.js?v=34" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=98">
+  <script src="/static/app.js?v=37" defer></script>
 </head>
 <body>
   <div id="page-start" aria-hidden="true"></div>
@@ -31,7 +31,7 @@
           <div class="file-group">
             <h3 id="uploaded-files-heading">已保存的訓練檔案</h3>
             <ul class="file-list" id="uploaded-files" aria-labelledby="uploaded-files-heading" tabindex="0" hidden></ul>
-            <p class="field-help" id="saved-files-empty" hidden>目前沒有已保存的訓練檔案。</p>
+            <p class="field-help" id="saved-files-empty" hidden>尚無已保存的檔案</p>
             <p class="feedback error" id="saved-files-error" role="status"></p>
           </div>
           <button class="action-button action-button--secondary" id="clear-training-files" type="button" disabled>清除已上傳資料</button>
@@ -48,7 +48,7 @@
               <h3 id="selected-files-heading">本次新增</h3>
               <ul class="file-list" id="selected-files" aria-labelledby="selected-files-heading" tabindex="0"></ul>
             </div>
-            <p class="field-help" id="training-file-help">只需選擇新收集的 Excel。啟動訓練時，系統會自動合併已保存的訓練檔案。</p>
+            <p class="field-help" id="training-file-help">只選新收集的 Excel，訓練時會自動合併已保存的檔案</p>
             <p id="train-file-error" class="feedback error" role="status"></p>
             <button class="action-button" id="train-button" type="submit" disabled>啟動訓練</button>
           </form>
@@ -59,7 +59,7 @@
 
         <section class="panel" id="independent-test" aria-labelledby="test-heading">
           <h2 id="test-heading">正式模型獨立測試</h2>
-          <p class="field-help">新一輪實測完成後，先在這裡評估，再到「模型訓練」上傳。模型沒看過的資料，才能測出真實準確率。</p>
+          <p class="field-help">新實測資料先在這裡測，再拿去訓練，才測得出真實準確率</p>
           <form id="test-form">
             <label class="file-picker" for="test-file">
               <span class="file-icon" aria-hidden="true"></span>
@@ -149,14 +149,14 @@
                 <tbody></tbody>
               </table>
               <div class="landing-heatmap-legend">
-                <p class="report-meta">底色越亮，代表有效球越多</p>
+                <p class="report-meta">越亮代表有效球越多</p>
                 <div id="landing-heatmap-scale" class="landing-heatmap-scale">
                   <span>0 球</span>
                   <span class="landing-heatmap-gradient" aria-hidden="true"></span>
                   <span id="landing-heatmap-maximum"></span>
                 </div>
               </div>
-              <p class="report-meta" id="landing-heatmap-note">組設定指落在該格的不同四參數組合數</p>
+              <p class="report-meta" id="landing-heatmap-note">組設定：落在該格的四參數組合數</p>
             </figure>
             <p id="unobserved-cells" class="report-meta"></p>
             <p id="coverage-warning" class="note"></p>
@@ -175,11 +175,11 @@
         <section class="panel" id="report-section" aria-labelledby="report-heading">
           <h2 id="report-heading">五折整批評估報表</h2>
           <div id="report" class="report-content" hidden>
-            <p id="report-note" class="report-meta"></p>
+            <p id="report-note" class="report-meta">成績來自五折留出的球。正式模型用全部資料重訓，實際表現以獨立測試為準。</p>
             <section class="report-block" aria-labelledby="fold-guide-heading">
               <header class="report-block-header">
                 <h3 id="fold-guide-heading">資料怎麼輪流驗證？</h3>
-                <p class="report-meta">每輪用 4 份資料訓練、1 份驗證，每份資料都輪到驗證一次。</p>
+                <p class="report-meta">每輪 4 份訓練、1 份驗證，輪完五輪</p>
               </header>
               <ol class="fold-rotation" id="fold-rotation" role="list"></ol>
               <details class="report-details">
@@ -250,15 +250,15 @@
                   <span id="validation-error-midpoint"></span>
                   <span id="validation-error-maximum"></span>
                 </div>
-                <p class="report-meta">數字越小，預測越接近實測落點</p>
+                <p class="report-meta">越小越準</p>
               </div>
               <dl class="validation-hits" id="validation-hits" aria-label="五折驗證命中率" hidden>
                 <div>
-                  <dt>預測的 X、Y 四捨五入後，兩個都猜中實際格子</dt>
+                  <dt>猜中格子</dt>
                   <dd><span data-count></span> 球，<strong data-rate></strong></dd>
                 </div>
                 <div>
-                  <dt>預測點到實際落點的直線距離不超過 1 格</dt>
+                  <dt>誤差 1 格以內</dt>
                   <dd><span data-count></span> 球，<strong data-rate></strong></dd>
                 </div>
               </dl>
@@ -277,6 +277,23 @@
                 <div id="metrics" class="report-detail-content"></div>
               </details>
             </section>
+            <section class="report-block" aria-labelledby="validity-heading">
+              <header class="report-block-header">
+                <h3 id="validity-heading">會不會是有效球？</h3>
+                <p id="validity-count" class="report-meta"></p>
+              </header>
+              <p id="validity-unavailable" class="note" hidden></p>
+              <div id="validity-content" class="validation-error-overview">
+                <p class="validation-mean">五折驗證猜對 <strong id="validity-accuracy"></strong></p>
+                <p id="validity-baseline" class="report-meta"></p>
+                <ul class="validation-error-bars" id="validity-bands" role="list"></ul>
+                <p class="report-meta">長條為實際有效比例，落在該區間內代表機率可信</p>
+                <details class="report-details">
+                  <summary>查看完整指標</summary>
+                  <div id="validity-metrics" class="report-detail-content"></div>
+                </details>
+              </div>
+            </section>
           </div>
           <p class="report-empty" id="report-status">等待訓練迴歸模型</p>
         </section>
@@ -289,11 +306,11 @@
             <p id="test-overlap" class="report-meta"></p>
             <dl class="validation-hits" id="test-hits" aria-label="獨立測試命中率">
               <div>
-                <dt>預測的 X、Y 四捨五入後，兩個都猜中實際格子</dt>
+                <dt>猜中格子</dt>
                 <dd><span data-count></span> 球，<strong data-rate></strong></dd>
               </div>
               <div>
-                <dt>預測點到實際落點的直線距離不超過 1 格</dt>
+                <dt>誤差 1 格以內</dt>
                 <dd><span data-count></span> 球，<strong data-rate></strong></dd>
               </div>
             </dl>
@@ -330,9 +347,9 @@
             <button class="action-button" id="predict-button" type="submit" disabled>預測落點</button>
           </form>
           <div id="prediction-result" class="result-box" aria-live="polite" aria-atomic="true">
-            <p class="result-label">界內落點估計</p>
+            <p class="result-label" id="prediction-label">界內落點估計</p>
             <p id="prediction-status">等待訓練迴歸模型</p>
-            <p class="field-help">球是否有效，以實測結果為準。</p>
+            <p id="prediction-validity" class="prediction-validity" hidden></p>
           </div>
         </section>
 
@@ -343,7 +360,7 @@
               aria-label="Player A 視角。中央五乘五格為有效落點，X 往下增加，Y 往右增加，左上是（1，1），右下是（5，5）。外圈為界外示意。">
               <span id="prediction-heatmap-marker" hidden></span>
             </div>
-            <figcaption class="field-help">格子越亮，越接近預測落點。外圈為界外示意。</figcaption>
+            <figcaption class="field-help">越亮越接近預測落點，外圈為界外</figcaption>
           </figure>
         </section>
 
@@ -373,7 +390,7 @@
           </div>
           <div class="result-box" aria-live="polite" aria-atomic="true">
             <p class="result-label">比對結果</p>
-            <p id="comparison">完成單球預測後即可比對。</p>
+            <p id="comparison">預測後即可比對</p>
           </div>
         </section>
       </section>

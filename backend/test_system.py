@@ -16,7 +16,8 @@ from .app import create_app
 from .excel_loader import EXCEL_HEADERS, DataError, ExcelSource, parse_integer, read_excel
 from .storage import PublishedRun, read_json, write_json
 from .training import (
-    TrainingError, engineer, evaluate, landing_errors, make_folds, make_model, single_threaded, train,
+    TrainingError, engineer, evaluate, landing_errors, make_folds, make_model, make_validity_model,
+    single_threaded, summarize_validity, train, train_validity, valid_probability,
 )
 
 
@@ -256,6 +257,47 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(record["baseline_x"], (15 - record["actual_x"]) / 4)
             self.assertEqual(record["baseline_y"], 2.0)
 
+    def test_validity_model_learns_which_settings_fly_out(self):
+        """強度高的設定全是無效球時，有效球機率要明顯偏低，且五折以四參數分組。"""
+        rows = [EXCEL_HEADERS] + [
+            ("測試", angle, 5, 1, strength, *(["飛出台面"] * 5 if strength > 50 else ["(3,3)"] * 5))
+            for angle in range(1, 11) for strength in (10, 20, 80, 90)
+        ]
+        balls, _ = read_excel([ExcelSource(1, "有效率.xlsx", io.BytesIO(workbook_bytes(rows)))], lambda *args: None)
+        stages = []
+        with patch("backend.training.TREE_COUNT", 20):
+            model, summary = train_validity(balls, lambda phase, *args, **kwargs: stages.append(phase))
+        self.assertEqual(set(stages), {"validity"})
+        self.assertTrue(summary["available"])
+        self.assertEqual((summary["balls"], summary["groups"]), (200, 40))
+        self.assertAlmostEqual(summary["valid_rate"], 0.5)
+        self.assertGreater(summary["accuracy"], 0.9)
+        self.assertLess(summary["brier"], summary["baseline_brier"])
+        self.assertLess(valid_probability(model, [[5, 5, 1, 90]])[0], 0.2)
+        self.assertGreater(valid_probability(model, [[5, 5, 1, 10]])[0], 0.8)
+
+    def test_validity_model_needs_both_outcomes_and_five_settings(self):
+        rows = [EXCEL_HEADERS] + [("測試", angle, 2, 3, 4, "(1,2)") for angle in range(1, 6)]
+        balls, _ = read_excel([ExcelSource(1, "全有效.xlsx", io.BytesIO(workbook_bytes(rows)))], lambda *args: None)
+        model, summary = train_validity(balls, lambda *args, **kwargs: None)
+        self.assertIsNone(model)
+        self.assertEqual(summary, {"available": False, "reason": "這批資料沒有無效球，無法學習哪些參數容易發出無效球。"})
+        rows = [EXCEL_HEADERS] + [("測試", angle, 2, 3, 4, "(1,2)", "未過網") for angle in range(1, 5)]
+        balls, _ = read_excel([ExcelSource(1, "組數不足.xlsx", io.BytesIO(workbook_bytes(rows)))], lambda *args: None)
+        self.assertIn("少於五組", train_validity(balls, lambda *args, **kwargs: None)[1]["reason"])
+
+    def test_validity_summary_bands_and_single_class_model(self):
+        labels = np.array([0, 0, 1, 1, 1])
+        summary = summarize_validity(labels, np.array([0.1, 0.3, 0.6, 0.9, 1.0]), np.full(5, 0.6))
+        self.assertEqual(
+            [(band["balls"], band["valid_balls"]) for band in summary["bands"]],
+            [(1, 0), (1, 0), (1, 1), (2, 2)],
+        )
+        self.assertEqual((summary["accuracy"], summary["baseline_accuracy"], summary["auc"]), (1.0, 0.6, 1.0))
+        self.assertAlmostEqual(summary["baseline_brier"], 0.24)
+        only_invalid = make_validity_model().fit([[n, 5, n, 10] for n in range(1, 6)], [0] * 5)
+        self.assertEqual(valid_probability(only_invalid, [[1, 5, 1, 10]]).tolist(), [0.0])
+
     def test_errors_and_fold_weighting(self):
         folds = [[{
             "actual_x": 2, "actual_y": 3, "predicted_x": x, "predicted_y": 4,
@@ -348,7 +390,9 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 status, prediction = await request(
                     app, "POST", "/api/predict", body=b'{"angle":1,"position":2,"spin":3,"strength":4}',
                 )
-                self.assertEqual((status, prediction), (200, {"run_id": "test-run", "x": 2.6, "y": 4.0}))
+                self.assertEqual((status, prediction), (200, {
+                    "run_id": "test-run", "x": 2.6, "y": 4.0, "valid_probability": None,
+                }))
                 self.assertEqual((await request(app, "POST", endpoint, **multipart(files * 2)))[0], 400)
 
             def evaluate_during_publication(published, _source):
@@ -452,7 +496,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(status, 202)
                     await app.state.task
                 _, report = await request(app, "GET", "/api/reports/latest")
-                self.assertEqual((report["report_version"], report["run_id"]), (2, new_job["run_id"]))
+                self.assertEqual((report["report_version"], report["run_id"]), (3, new_job["run_id"]))
         restarted = create_app(self.root)
         async with restarted.router.lifespan_context(restarted):
             self.assertEqual(await request(restarted, "GET", "/api/reports/latest"), (200, report))
@@ -535,7 +579,13 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(report["data"]["training_groups"], 15)
                 keys = ("total_balls", "valid_balls", "invalid_balls", "missing_balls")
                 self.assertEqual([report["data"][key] for key in keys], [300, 180, 60, 60])
-                self.assertEqual(report["report_version"], 2)
+                self.assertEqual(report["report_version"], 3)
+                validity = report["validity"]
+                self.assertTrue(validity["available"])
+                self.assertEqual((validity["balls"], validity["groups"]), (240, 15))
+                self.assertEqual(sum(band["balls"] for band in validity["bands"]), 240)
+                self.assertEqual(sum(band["valid_balls"] for band in validity["bands"]), 180)
+                self.assertTrue((root / "artifacts" / run_id / "model_valid.joblib").is_file())
                 self.assertEqual(set(report["selection"]), {
                     *(f"{name}{axis}" for name in ("RF", "ET", "HGB", "ENS") for axis in "xy"),
                     "baseline_x", "baseline_y",
@@ -631,4 +681,8 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     await request(restarted, "GET", "/api/reports/latest"), (200, report),
                 )
                 status, result = await request(restarted, "POST", "/api/predict", body=input_values)
-                self.assertEqual((status, set(result), result["run_id"]), (200, {"run_id", "x", "y"}, run_id))
+                self.assertEqual(
+                    (status, set(result), result["run_id"]),
+                    (200, {"run_id", "x", "y", "valid_probability"}, run_id),
+                )
+                self.assertTrue(0 <= result["valid_probability"] <= 1)

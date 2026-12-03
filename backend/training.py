@@ -7,9 +7,10 @@ from statistics import mean
 
 import numpy as np
 from sklearn.ensemble import (
-    ExtraTreesRegressor, HistGradientBoostingRegressor, RandomForestRegressor, VotingRegressor,
+    ExtraTreesRegressor, HistGradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor,
+    VotingRegressor,
 )
-from sklearn.metrics import mean_squared_error
+from sklearn.metrics import mean_squared_error, roc_auc_score
 from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer
@@ -29,11 +30,10 @@ CANDIDATES = {
     for algorithm in ALGORITHMS
 }
 CROSS_VALIDATION_FITS = len(FOLDS) * 2 * len(BASE_ALGORITHMS)
-REPORT_NOTE = (
-    "五折成績來自各折留出的球，同一套五折也用於選模。"
-    "候選模型為 Random Forest、Extra Trees、梯度提升樹及三者平均，旋球以圓盤角度轉換並加入參數交互項。"
-    "正式 X、Y 模型用本批全部有效球重訓，正式模型的表現由另備的獨立測試資料評估。"
-)
+VALIDITY_FITS = len(FOLDS) + 1
+# 有效球機率分段，用來檢查「機率說 20%」時實測是否真的大約兩成有效。
+VALIDITY_BANDS = (0.0, 0.2, 0.5, 0.8, 1.0)
+REPORT_NOTE = "成績來自五折留出的球。正式模型用全部資料重訓，實際表現以獨立測試為準。"
 
 
 class TrainingError(ValueError):
@@ -209,6 +209,97 @@ def make_model(algorithm):
     ])
 
 
+def make_validity_model():
+    """預測一組四參數發出有效球的機率；輸入同樣是原始四參數。"""
+    return Pipeline([
+        ("features", FunctionTransformer(engineer, validate=True)),
+        ("model", RandomForestClassifier(
+            n_estimators=TREE_COUNT, min_samples_leaf=5, max_features=0.6,
+            n_jobs=-1, random_state=RANDOM_SEED,
+        )),
+    ])
+
+
+def valid_probability(model, features):
+    """回傳有效球（類別 1）的機率；訓練資料只有單一類別時也能正確回答。"""
+    classes = list(model.classes_)
+    if 1 not in classes:
+        return np.zeros(len(features))
+    return model.predict_proba(features)[:, classes.index(1)]
+
+
+def validity_skip_reason(labels, groups):
+    if np.unique(groups).size < len(FOLDS):
+        return "全部球（含無效球）的四參數組合少於五組，無法做五折驗證。"
+    if labels.all():
+        return "這批資料沒有無效球，無法學習哪些參數容易發出無效球。"
+    return None
+
+
+def validity_folds(features, labels, groups):
+    options = dict(n_splits=len(FOLDS), shuffle=True, random_state=RANDOM_SEED)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        try:
+            folds = list(StratifiedGroupKFold(**options).split(features, labels, groups))
+            validate_folds(folds, groups)
+            return folds, "StratifiedGroupKFold"
+        except (ValueError, TrainingError):
+            return list(GroupKFold(**options).split(features, labels, groups)), "GroupKFold"
+
+
+def summarize_validity(labels, probabilities, baseline):
+    """以逐球留出機率評估：分段命中、Brier 分數與 AUC，並和「只猜整體有效率」的基準線比較。"""
+    bands = []
+    for low, high in zip(VALIDITY_BANDS, VALIDITY_BANDS[1:]):
+        inside = (probabilities >= low) & ((probabilities < high) if high < 1 else (probabilities <= high))
+        balls = int(inside.sum())
+        bands.append({
+            "low": low, "high": high, "balls": balls,
+            "valid_balls": int(labels[inside].sum()),
+            "mean_probability": float(probabilities[inside].mean()) if balls else None,
+        })
+    majority = labels.mean() >= 0.5
+    return {
+        "balls": int(labels.size),
+        "valid_rate": float(labels.mean()),
+        "accuracy": float(((probabilities >= 0.5) == labels).mean()),
+        "baseline_accuracy": float((labels == majority).mean()),
+        "brier": float(np.mean((probabilities - labels) ** 2)),
+        "baseline_brier": float(np.mean((baseline - labels) ** 2)),
+        "auc": float(roc_auc_score(labels, probabilities)) if 0 < labels.sum() < labels.size else None,
+        "bands": bands,
+    }
+
+
+def train_validity(balls, progress):
+    """用全部球（含無效球）訓練有效球機率模型；資料不足時回傳原因而不中斷落點訓練。"""
+    features = np.asarray([ball.parameters for ball in balls], dtype=int)
+    labels = np.asarray([is_valid(ball.landing) for ball in balls], dtype=int)
+    _, groups = np.unique(features, axis=0, return_inverse=True)
+    groups = groups.ravel()
+    reason = validity_skip_reason(labels, groups)
+    if reason:
+        return None, {"available": False, "reason": reason}
+
+    folds, method = validity_folds(features, labels, groups)
+    probabilities = np.empty(len(balls))
+    baseline = np.empty(len(balls))
+    for completed, (fold, (training, validation)) in enumerate(zip(FOLDS, folds, strict=True)):
+        progress("validity", f"{fold} 折有效球機率", completed=completed, total=VALIDITY_FITS)
+        model = make_validity_model().fit(features[training], labels[training])
+        probabilities[validation] = valid_probability(model, features[validation])
+        baseline[validation] = labels[training].mean()
+    progress("validity", "重訓有效球機率模型", completed=len(FOLDS), total=VALIDITY_FITS)
+    model = single_threaded(make_validity_model().fit(features, labels))
+    return model, {
+        "available": True,
+        "method": method,
+        "groups": int(np.unique(groups).size),
+        **summarize_validity(labels, probabilities, baseline),
+    }
+
+
 def landing_errors(actual, predicted):
     dx = float(predicted[0] - actual[0])
     dy = float(predicted[1] - actual[1])
@@ -268,6 +359,7 @@ def validation_record(ball, fold, predictions, winners):
 
 
 def train(balls, counts, run_id, progress):
+    all_balls = balls
     balls = [ball for ball in balls if is_valid(ball.landing)]
     counts = {
         **counts, "training_balls": len(balls),
@@ -340,6 +432,9 @@ def train(balls, counts, run_id, progress):
         winner = winners[axis]
         progress("refitting", f"重訓 {axis.upper()} 軸 {winner}", completed=column, total=2)
         models[axis] = single_threaded(make_model(CANDIDATES[winner][0]).fit(features, coordinates[:, column]))
+    validity_model, validity = train_validity(all_balls, progress)
+    if validity_model is not None:
+        models["valid"] = validity_model
     return models, records, {
         "run_id": run_id,
         "data": counts,
@@ -350,5 +445,6 @@ def train(balls, counts, run_id, progress):
         "validation_hits": validation_hits(records),
         "evaluation": evaluate(records),
         "baseline_evaluation": evaluate(records, "baseline_x", "baseline_y"),
+        "validity": validity,
         "note": REPORT_NOTE,
     }

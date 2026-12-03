@@ -9,14 +9,16 @@ from uuid import UUID
 
 import joblib
 import sklearn
-from sklearn.base import is_regressor
+from sklearn.base import is_classifier, is_regressor
 from sklearn.utils.validation import check_is_fitted
 
 from .excel_loader import PARAMETER_KEYS, ExcelSource
 
 
 # 版本 2：模型內含旋球角度與交互特徵轉換，候選加入梯度提升樹及三模型平均。
-REPORT_VERSION = 2
+# 版本 3：另加有效球機率模型。版本 2 仍可載入，只是沒有有效球機率。
+REPORT_VERSION = 3
+SUPPORTED_REPORT_VERSIONS = {2, 3}
 
 
 @dataclass(frozen=True)
@@ -144,7 +146,7 @@ def load_bundle(directory, run_id):
     report = read_json(directory / "report.json")
     if not isinstance(report, dict):
         raise ValueError("訓練報表須為 JSON 物件。")
-    if type(report.get("report_version")) is not int or report["report_version"] != REPORT_VERSION:
+    if type(report.get("report_version")) is not int or report["report_version"] not in SUPPORTED_REPORT_VERSIONS:
         raise ValueError(f"不支援的報表版本（{report.get('report_version')}），請重新訓練。")
     if report["run_id"] != run_id or report["scikit_learn_version"] != sklearn.__version__:
         raise ValueError("訓練批次或 scikit-learn 版本不符。")
@@ -164,6 +166,14 @@ def load_bundle(directory, run_id):
         check_is_fitted(model)
         if model.n_features_in_ != len(PARAMETER_KEYS):
             raise ValueError(f"{axis.upper()} 軸模型的輸入參數數目不符。")
+    if (report.get("validity") or {}).get("available"):
+        model = joblib.load(directory / "model_valid.joblib")
+        if not is_classifier(model):
+            raise ValueError("有效球機率模型須為分類模型。")
+        check_is_fitted(model)
+        if model.n_features_in_ != len(PARAMETER_KEYS) or not set(model.classes_) <= {0, 1}:
+            raise ValueError("有效球機率模型的輸入參數或類別不符。")
+        models["valid"] = model
     return PublishedRun(report, models, settings)
 
 
