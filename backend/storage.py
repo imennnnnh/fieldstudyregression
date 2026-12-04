@@ -18,8 +18,11 @@ from .excel_loader import PARAMETER_KEYS, ExcelSource
 # 版本 2：模型內含旋球角度與交互特徵轉換，候選加入梯度提升樹及三模型平均。
 # 版本 3：另加有效球機率模型。版本 2 仍可載入，只是沒有有效球機率。
 # 版本 4：候選加入 MLP，模型平均改為四者；報表另記已實測參數的命中率。舊版仍可載入。
-REPORT_VERSION = 4
-SUPPORTED_REPORT_VERSIONS = {2, 3, 4}
+# 版本 5：已實測參數的命中率改用逐球五折（不再拿訓練球回測，舊算法偏高）。
+REPORT_VERSION = 5
+SUPPORTED_REPORT_VERSIONS = {2, 3, 4, 5}
+# 從這一版起，報表的 seen_evaluation 才是沒看過該球的成績；更舊的版本不拿來給使用者看。
+HONEST_SEEN_EVALUATION_VERSION = 5
 
 
 @dataclass(frozen=True)

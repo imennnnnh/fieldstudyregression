@@ -60,6 +60,7 @@ const phases = {
   splitting: "五折切分",
   cross_validation: "五折訓練與驗證",
   evaluating: "選模與整批評估",
+  seen_validation: "已實測參數命中率",
   refitting: "正式模型重訓",
   validity: "有效球機率模型",
   publishing: "保存與發布",
@@ -1405,10 +1406,11 @@ function renderPredictionEvidence(result) {
   measured.hidden = !result;
 
   const rate = result?.reliability;
+  // 已實測的命中率量的是同一次連發的重現性；改天重測同一組參數，實測資料顯示會明顯較低。
   setText(reliability, rate
-    ? (total ? "已實測參數" : "未實測參數") + "的預測，同一格命中約 " + Math.round(rate.same_cell * 100) +
+    ? (total ? "已實測參數（同一次連發）" : "未實測參數") + "的預測，同一格命中約 " + Math.round(rate.same_cell * 100) +
       "%、差一格以內約 " + Math.round(rate.within_one * 100) + "%，平均偏差 " +
-      rate.mean_distance.toFixed(2) + " 格"
+      rate.mean_distance.toFixed(2) + " 格" + (total ? "；改天重測同一組參數，命中率通常較低" : "")
     : "");
   reliability.hidden = !rate;
 }

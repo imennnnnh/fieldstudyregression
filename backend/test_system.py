@@ -13,16 +13,29 @@ from uuid import uuid4
 import numpy as np
 from openpyxl import Workbook
 
-from .app import create_app
+from .app import create_app, reliability
 from .excel_loader import EXCEL_HEADERS, DataError, ExcelSource, parse_integer, read_excel
 from .storage import KEEP_RUNS, PublishedRun, prune_old_runs, read_json, write_json
 from .training import (
     TrainingError, engineer, evaluate, landing_errors, make_folds, make_model, make_validity_model,
-    outlier_mask, single_threaded, summarize_validity, train, train_validity, valid_probability,
+    outlier_mask, seen_evaluation, seen_folds, single_threaded, summarize_validity, train, train_validity, valid_probability,
 )
 
 
 RUNTIME = Path(__file__).resolve().parent.parent / "runtime"
+
+
+class GroupMean:
+    """測試用模型：預測同四參數訓練球的平均；看過這顆球就會被拉向它自己。"""
+
+    def fit(self, inputs, target):
+        self.means = {}
+        for row, value in zip(map(tuple, inputs), target):
+            self.means.setdefault(row, []).append(value)
+        return self
+
+    def predict(self, inputs):
+        return [float(np.mean(self.means.get(tuple(row), [3.0]))) for row in inputs]
 
 
 def workbook_bytes(rows, extra_sheets=None):
@@ -292,7 +305,9 @@ class ModelTests(unittest.TestCase):
         ):
             _, records, report = train(balls, counts, "test", lambda *args, **kwargs: None)
         self.assertEqual(report["winners"], {"x": "RFx", "y": "RFy"})
+        # 五組各只有一顆球：已實測參數命中率沒有球可計分，不多訓練，也不給數字。
         self.assertEqual([count for count, _ in fitted], [4] * 40 + [5, 5])
+        self.assertIsNone(report["seen_evaluation"])
         self.assertEqual(report["selection"]["RFx"], report["selection"]["baseline_x"])
         self.assertEqual(report["selection"]["ENSx"], report["selection"]["baseline_x"])
         self.assertEqual(report["selection"]["RFy"], report["selection"]["baseline_y"])
@@ -300,6 +315,56 @@ class ModelTests(unittest.TestCase):
         for record in records:
             self.assertEqual(record["baseline_x"], (15 - record["actual_x"]) / 4)
             self.assertEqual(record["baseline_y"], 2.0)
+
+    def test_seen_evaluation_never_scores_a_ball_the_model_saw(self):
+        """已實測參數命中率：每顆球由同組其他球訓練、沒看過這顆的模型來猜；整組只有一顆的球不計分。"""
+        features = np.asarray([[group, 5, 1, 50] for group in range(1, 7) for _ in range(5)] + [[20, 5, 1, 50]])
+        # 每組五球 X 為 2,2,3,4,4：拿掉任何一顆，剩下的仍連在一起，不會有離群球。Y 固定。
+        coordinates = np.asarray([(x, group % 5 + 1) for group in range(1, 7) for x in (2, 2, 3, 4, 4)] + [(3, 3)])
+        _, groups = np.unique(features, axis=0, return_inverse=True)
+        groups = groups.ravel()
+
+        for training, validation in seen_folds(groups):
+            self.assertFalse(np.intersect1d(training, validation).size)
+            # 同組五球平均分到五折：每折每組剛好一顆。
+            self.assertEqual(sorted(groups[validation][groups[validation] < 6].tolist()), list(range(6)))
+
+        stages = []
+        with patch("backend.training.make_model", side_effect=lambda algorithm: GroupMean()):
+            result = seen_evaluation(
+                features, coordinates, groups,
+                {"x": "RFx", "y": "RFy"}, lambda phase, *args, **kwargs: stages.append(phase),
+            )
+        self.assertEqual(set(stages), {"seen_validation"})
+        self.assertEqual(result["balls"], 30)
+        # 猜 X=k 那顆時只看得到同組另外四顆：(15-k)/4，差 1.25、0、1.25。若偷看到自己（五顆平均 3），平均偏差會是 0.8 而不是 1.0。
+        self.assertAlmostEqual(result["mean_distance"], 1.0)
+        # 只有 X=3 那顆猜中（3.25、2.75 都四捨五入成 3）。
+        self.assertAlmostEqual(result["same_cell"], 0.2)
+
+    def test_seen_evaluation_judges_outliers_without_the_held_out_ball(self):
+        """離群球每折只用教材判斷：考卷那顆球的落點不能決定哪些教材球被剔除。"""
+        # 第一組 X 為 1,1,4,4,4：五顆一起看時兩顆 1 是離群球。
+        # 但拿掉一顆 4 當考卷後，教材剩 1,1,4,4，兩群一樣大、無法判斷，不剔除，平均 2.5。
+        # 若用全部資料判斷，兩顆 1 一律被剔除，猜 4 的球會被猜成 4（偷看到考卷那顆在 4 那群）。
+        features = np.asarray([[1, 5, 1, 50]] * 5 + [[2, 5, 1, 50]] * 5)
+        coordinates = np.asarray([(x, 3) for x in (1, 1, 4, 4, 4)] + [(2, 3)] * 5)
+        _, groups = np.unique(features, axis=0, return_inverse=True)
+
+        with patch("backend.training.make_model", side_effect=lambda algorithm: GroupMean()):
+            result = seen_evaluation(
+                features, coordinates, groups.ravel(), {"x": "RFx", "y": "RFy"}, lambda *args, **kwargs: None,
+            )
+        # 考 X=1：教材 1,4,4,4，那顆 1 是離群球，猜 4，差 3。考 X=4：教材 1,1,4,4 不剔除，猜 2.5，差 1.5。
+        # 第一組 (3+3+1.5×3)/5 = 2.1；第二組全中。偷看的話第一組只有 (3+3)/5 = 1.2，同格 0.8。
+        self.assertAlmostEqual(result["mean_distance"], (3 + 3 + 1.5 * 3) / 10)
+        self.assertAlmostEqual(result["same_cell"], 0.5)
+
+    def test_old_reports_hide_the_inflated_seen_rate(self):
+        """版本 4 的已實測命中率是拿訓練球回測，偏高，單球預測不顯示；版本 5 起照常顯示。"""
+        seen = {"balls": 10, "same_cell": 0.9, "within_one": 1.0, "mean_distance": 0.2}
+        self.assertIsNone(reliability({"report_version": 4, "seen_evaluation": seen}, True))
+        self.assertEqual(reliability({"report_version": 5, "seen_evaluation": seen}, True), seen)
 
     def test_validity_model_learns_which_settings_fly_out(self):
         """強度高的設定全是無效球時，有效球機率要明顯偏低，且五折以四參數分組。"""
@@ -541,7 +606,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(status, 202)
                     await app.state.task
                 _, report = await request(app, "GET", "/api/reports/latest")
-                self.assertEqual((report["report_version"], report["run_id"]), (4, new_job["run_id"]))
+                self.assertEqual((report["report_version"], report["run_id"]), (5, new_job["run_id"]))
         restarted = create_app(self.root)
         async with restarted.router.lifespan_context(restarted):
             self.assertEqual(await request(restarted, "GET", "/api/reports/latest"), (200, report))
@@ -627,7 +692,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(counts["fitted_balls"], counts["training_balls"])
                 keys = ("total_balls", "valid_balls", "invalid_balls", "missing_balls")
                 self.assertEqual([report["data"][key] for key in keys], [300, 180, 60, 60])
-                self.assertEqual(report["report_version"], 4)
+                self.assertEqual(report["report_version"], 5)
                 seen = report["seen_evaluation"]
                 self.assertEqual(seen["balls"], 180)
                 self.assertTrue(0 <= seen["same_cell"] <= seen["within_one"] <= 1)

@@ -20,7 +20,7 @@ from starlette.staticfiles import StaticFiles
 from .evaluation import evaluate_test_workbook
 from .excel_loader import PARAMETERS, DataError, ExcelSource, parse_integer, read_excel
 from .storage import (
-    clear_training_files, load_latest, load_training_files, publish, read_json,
+    HONEST_SEEN_EVALUATION_VERSION, clear_training_files, load_latest, load_training_files, publish, read_json,
     stage_training_files, write_json,
 )
 from .training import TrainingError, train, valid_probability
@@ -286,6 +286,9 @@ async def evaluate_model(request):
 def reliability(report, measured):
     """依這組參數有沒有實測過，回傳同類預測過去的命中率，讓使用者知道這個預測能信幾分。"""
     if measured:
+        # 版本 5 之前的已實測命中率是拿訓練球回測，偏高，寧可不顯示。
+        if report.get("report_version", 0) < HONEST_SEEN_EVALUATION_VERSION:
+            return None
         return report.get("seen_evaluation")
     evaluation, hits = report.get("evaluation"), report.get("validation_hits")
     if not evaluation or not hits:

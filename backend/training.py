@@ -11,7 +11,7 @@ from sklearn.ensemble import (
     VotingRegressor,
 )
 from sklearn.metrics import mean_squared_error, roc_auc_score
-from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
+from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold, StratifiedKFold
 from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
@@ -407,16 +407,50 @@ def summarize_hits(records):
     }
 
 
-def seen_evaluation(models, features, coordinates):
-    """正式模型對「已實測過的四參數」的表現：拿訓練球本身回測，代表輸入測過的參數時有多準。"""
-    predicted = np.column_stack([models[axis].predict(features) for axis in "xy"])
+def seen_folds(groups):
+    """逐球五折：以四參數組當分層標籤，同組的球盡量分散到各折。"""
+    options = dict(n_splits=len(FOLDS), shuffle=True, random_state=RANDOM_SEED)
+    indices = np.arange(len(groups))
+    with warnings.catch_warnings():
+        # 有些組不到五顆球時 sklearn 會警告，這裡本來就預期如此。
+        warnings.simplefilter("ignore", UserWarning)
+        try:
+            return list(StratifiedKFold(**options).split(indices, groups))
+        except ValueError:
+            # 每組都不到五顆球時無法分層，改用單純隨機切。
+            return list(KFold(**options).split(indices))
+
+
+def seen_evaluation(features, coordinates, groups, winners, progress):
+    """「已實測參數」的命中率：同一次連發的其他球都當過教材，再猜這一球。
+
+    不能拿正式模型回測它訓練過的同一批球（等於拿考過的考卷再考一次，會偏高）。
+    改成逐球五折：每顆球由「同組其他球都當過教材、只有這顆沒看過」的兩軸勝者模型來猜。
+    同組沒有其他球可當教材的球（例如整組只有一顆有效球）不計分；全部都不能計分時回傳 None。
+    同組的球多半是同一列連發的五球，所以這是「同一次連發」的重現性；改天重測同一組參數會低一些。
+    離群球每折只用教材自己判斷：用全部資料判斷的話，考卷那顆球的落點會影響哪些教材球被剔除，等於偷看。
+    """
+    predicted = np.empty(coordinates.shape, dtype=float)
+    scored = np.zeros(len(groups), dtype=bool)
+    total = len(FOLDS) * 2
+    for index, (fold, (training, validation)) in enumerate(zip(FOLDS, seen_folds(groups), strict=True)):
+        training = training[~outlier_mask(coordinates[training], groups[training])]
+        scored[validation] = np.isin(groups[validation], groups[training])
+        if not scored[validation].any():
+            continue
+        for column, axis in enumerate("xy"):
+            progress("seen_validation", f"{fold} 折 {winners[axis]}", completed=index * 2 + column, total=total)
+            model = make_model(CANDIDATES[winners[axis]][0]).fit(features[training], coordinates[training, column])
+            predicted[validation, column] = model.predict(features[validation])
+    if not scored.any():
+        return None
     return summarize_hits([
         {
             "actual_x": int(actual[0]), "actual_y": int(actual[1]),
             "predicted_x": float(estimate[0]), "predicted_y": float(estimate[1]),
             **landing_errors(actual, estimate),
         }
-        for actual, estimate in zip(coordinates, predicted, strict=True)
+        for actual, estimate in zip(coordinates[scored], predicted[scored], strict=True)
     ])
 
 
@@ -463,7 +497,8 @@ def train(balls, counts, run_id, progress):
     features = np.asarray([ball.parameters for ball in balls], dtype=int)
     coordinates = np.asarray([ball.landing for ball in balls], dtype=int)
     _, groups = np.unique(features, axis=0, return_inverse=True)
-    outliers = outlier_mask(coordinates, groups.ravel())
+    groups = groups.ravel()
+    outliers = outlier_mask(coordinates, groups)
     counts["outlier_balls"] = int(outliers.sum())
     summary = summarize_data(balls, features, coordinates)
     progress("splitting", "建立 A～E 五折", counts=counts)
@@ -523,6 +558,8 @@ def train(balls, counts, run_id, progress):
         for ball, outlier in zip(balls, outliers, strict=True)
     ]
 
+    seen = seen_evaluation(features, coordinates, groups, winners, progress)
+
     models = {}
     kept = ~outliers
     for column, axis in enumerate("xy"):
@@ -535,7 +572,7 @@ def train(balls, counts, run_id, progress):
     if validity_model is not None:
         models["valid"] = validity_model
     return models, records, {
-        "seen_evaluation": seen_evaluation(models, features, coordinates),
+        "seen_evaluation": seen,
         "run_id": run_id,
         "data": counts,
         "data_summary": summary,
