@@ -1383,13 +1383,13 @@ function validityLevel(probability) {
 function renderPredictionValidity(probability) {
   const level = validityLevel(probability);
   const line = byId("prediction-validity");
-  const rate = level ? `有效球機率 ${Math.round(probability * 100)}%` : "";
-  const notes = { unlikely: " · 極可能無效球", uncertain: " · 可能無效球", likely: "" };
+  const rate = level ? `有效機率 ${Math.round(probability * 100)}%` : "";
+  const notes = { unlikely: " · 極可能無效", uncertain: " · 可能無效", likely: "" };
   setText(line, level ? rate + notes[level] : "");
   line.hidden = !level;
   if (level) predictionResult.dataset.validity = level;
   else delete predictionResult.dataset.validity;
-  setText(byId("prediction-label"), level === "unlikely" ? "落點估計（僅供參考）" : "界內落點估計");
+  setText(byId("prediction-label"), level === "unlikely" ? "落點估計（參考）" : "界內落點估計");
   predictionHeatmap.classList.toggle("is-unlikely", level === "unlikely");
 }
 
@@ -1399,16 +1399,16 @@ function renderPredictionEvidence(result) {
   const reliability = byId("prediction-reliability");
   const cells = result?.measured ?? [];
   const total = cells.reduce((sum, { balls }) => sum + balls, 0);
-  setText(measured, !result ? "" : total
-    ? "這組參數已實測 " + total + " 球：" +
-      cells.map(({ x, y, balls }) => formatLanding(x, y) + " " + balls + " 球").join("、")
-    : "這組參數還沒實測過，落點由附近測過的參數推估");
-  measured.hidden = !result;
+  setText(measured, total
+    ? "已實測 " + total + " 球：" +
+      cells.map(({ x, y, balls }) => formatLanding(x, y) + " ×" + balls).join("、")
+    : "");
+  measured.hidden = !total;
 
   const rate = result?.reliability;
   // 已實測的命中率量的是同一次連發的重現性；改天重測同一組參數，實測資料顯示會明顯較低。
   setText(reliability, rate
-    ? (total ? "已實測參數（同一次連發）" : "未實測參數") + "的預測，同一格命中約 " + Math.round(rate.same_cell * 100) +
+    ? (total ? "準確率（同一次連發）：" : "準確率：") + "同一格命中約 " + Math.round(rate.same_cell * 100) +
       "%、差一格以內約 " + Math.round(rate.within_one * 100) + "%，平均偏差 " +
       rate.mean_distance.toFixed(2) + " 格" + (total ? "；改天重測同一組參數，命中率通常較低" : "")
     : "");
