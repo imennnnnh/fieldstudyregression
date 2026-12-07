@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,13 +13,29 @@ from uuid import uuid4
 import numpy as np
 from openpyxl import Workbook
 
-from .app import compare_landing, create_app
+from .app import create_app, reliability
 from .excel_loader import EXCEL_HEADERS, DataError, ExcelSource, parse_integer, read_excel
-from .storage import PublishedRun, read_json, save_uploads, write_json
-from .training import TrainingError, evaluate, landing_errors, make_folds, make_model, train
+from .storage import KEEP_RUNS, PublishedRun, prune_old_runs, read_json, write_json
+from .training import (
+    TrainingError, engineer, evaluate, landing_errors, make_folds, make_model, make_validity_model,
+    outlier_mask, seen_evaluation, seen_folds, single_threaded, summarize_validity, train, train_validity, valid_probability,
+)
 
 
 RUNTIME = Path(__file__).resolve().parent.parent / "runtime"
+
+
+class GroupMean:
+    """測試用模型：預測同四參數訓練球的平均；看過這顆球就會被拉向它自己。"""
+
+    def fit(self, inputs, target):
+        self.means = {}
+        for row, value in zip(map(tuple, inputs), target):
+            self.means.setdefault(row, []).append(value)
+        return self
+
+    def predict(self, inputs):
+        return [float(np.mean(self.means.get(tuple(row), [3.0]))) for row in inputs]
 
 
 def workbook_bytes(rows, extra_sheets=None):
@@ -72,7 +89,6 @@ class DataTests(unittest.TestCase):
             ],
             [40, 12, 6, 22],
         )
-        self.assertEqual(counts["sources"][0]["sheets"], ["實測", "補測"])
         self.assertNotIn("training_balls", counts)
         self.assertNotIn("training_groups", counts)
 
@@ -124,6 +140,44 @@ class ModelTests(unittest.TestCase):
             seen.extend(validation.tolist())
         self.assertEqual(sorted(seen), list(range(len(features))))
         return meta
+
+    def test_outlier_mask_drops_disconnected_balls_per_axis(self):
+        """同組五球 X、Y 分開看，不和多數「連在一起」的球才算離群；平手或球太少不剔除。"""
+        cases = [
+            # X 的 1 和其他球隔一格以上 → 離群；3、4 相鄰算連在一起。
+            ([(3, 2), (4, 2), (4, 2), (3, 2), (1, 2)], [False, False, False, False, True]),
+            # Y 的 5 與多數群斷開 → 離群；X 都連在一起。
+            ([(2, 1), (2, 2), (3, 1), (2, 2), (2, 5)], [False, False, False, False, True]),
+            # 2 對 2 平手，無法判斷誰才正常 → 不剔除。
+            ([(1, 3), (1, 3), (4, 3), (4, 3)], [False] * 4),
+            # 只有兩顆球 → 不判斷。
+            ([(1, 1), (5, 5)], [False, False]),
+        ]
+        for landings, expected in cases:
+            with self.subTest(landings=landings):
+                coordinates = np.asarray(landings)
+                groups = np.zeros(len(landings), dtype=int)
+                self.assertEqual(outlier_mask(coordinates, groups).tolist(), expected)
+        # 不同組各自判斷，不會互相影響。
+        coordinates = np.asarray([(1, 1)] * 3 + [(5, 5)] * 3)
+        self.assertFalse(outlier_mask(coordinates, np.asarray([0, 0, 0, 1, 1, 1])).any())
+
+    def test_prune_old_runs_keeps_recent_and_current(self):
+        """只留最近幾份模型資料夾；正式模型即使最舊也不刪，非 run_id 的資料夾不動。"""
+        RUNTIME.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=RUNTIME) as directory:
+            artifacts = Path(directory)
+            runs = [str(uuid4()) for _ in range(KEEP_RUNS + 2)]
+            for age, run_id in enumerate(runs):
+                (artifacts / run_id).mkdir()
+                stamp = 1_000_000 + age
+                os.utime(artifacts / run_id, (stamp, stamp))
+            (artifacts / ".staging-x").mkdir()
+            (artifacts / "latest_success.json").write_text("{}", encoding="utf-8")
+            current = runs[0]  # 最舊的那份是正式模型
+            prune_old_runs(artifacts, current)
+            kept = {path.name for path in artifacts.iterdir()}
+            self.assertEqual(kept, {current, *runs[-(KEEP_RUNS - 1):], ".staging-x", "latest_success.json"})
 
     def test_stratified_fold_keeps_sparse_warning(self):
         split = self.splits_for(10, 1)
@@ -184,17 +238,48 @@ class ModelTests(unittest.TestCase):
         backup.assert_not_called()
 
     def test_model_settings(self):
-        for algorithm, name in (("RF", "RandomForestRegressor"), ("ET", "ExtraTreesRegressor")):
-            model = make_model(algorithm)
-            self.assertEqual(type(model).__name__, name)
-            settings = model.get_params()
-            self.assertEqual(settings["n_estimators"], 500)
-            self.assertEqual(settings["random_state"], 42)
-            self.assertEqual(settings["max_features"], 2)
-            self.assertIsNone(settings["max_depth"])
-            self.assertEqual(settings["bootstrap"], algorithm == "RF")
-            self.assertIsNone(settings["max_samples"])
-            self.assertIsNone(settings["n_jobs"])
+        expected = {
+            "RF": ("RandomForestRegressor", {"n_estimators": 300, "min_samples_leaf": 3, "max_features": 0.6}),
+            "ET": ("ExtraTreesRegressor", {"n_estimators": 300, "min_samples_leaf": 3, "max_features": 1.0}),
+            "HGB": ("HistGradientBoostingRegressor", {"max_iter": 400, "learning_rate": 0.05, "early_stopping": False}),
+        }
+        for algorithm, (name, settings) in expected.items():
+            estimator = make_model(algorithm).named_steps["model"]
+            self.assertEqual(type(estimator).__name__, name)
+            self.assertEqual(estimator.get_params()["random_state"], 42)
+            for key, value in settings.items():
+                self.assertEqual(estimator.get_params()[key], value)
+        ensemble = make_model("ENS").named_steps["model"]
+        self.assertEqual(type(ensemble).__name__, "VotingRegressor")
+        self.assertEqual([name for name, _ in ensemble.estimators], ["RF", "ET", "HGB", "MLP"])
+        mlp = make_model("MLP").named_steps["model"].named_steps["mlp"]
+        self.assertEqual(type(mlp).__name__, "AdaptiveMLP")
+        self.assertEqual(
+            (mlp.hidden_layer_sizes, mlp.early_stopping, mlp.random_state), ((64, 64), True, 42),
+        )
+
+    def test_spin_is_treated_as_a_dial(self):
+        """旋球 01 在圓盤頂端、16 在側邊、31 在底部，59 與 01 相鄰。"""
+        rows = engineer([[7, 5, 1, 10], [7, 5, 16, 10], [7, 5, 59, 10], [7, 5, 31, 10]])
+        self.assertEqual(rows.shape, (4, 10))
+        side, top = rows[:, 2], rows[:, 3]
+        self.assertAlmostEqual(side[0], 0.0)
+        self.assertAlmostEqual(top[0], 1.0)
+        self.assertAlmostEqual(side[1], 1.0)
+        self.assertAlmostEqual(top[3], -1.0)
+        self.assertLess(np.hypot(side[2] - side[0], top[2] - top[0]), 0.25)
+        model = make_model("RF").fit([[n, 5, n, 10] for n in range(1, 9)], range(8))
+        self.assertEqual(model.n_features_in_, 4)
+
+    def test_saved_models_predict_single_threaded(self):
+        """正式模型存檔前改為單執行緒，個別模型與模型平均都要生效。"""
+        features, target = [[n, 5, n, 10] for n in range(1, 13)], range(12)
+        for algorithm in ("RF", "ET", "ENS"):
+            estimator = single_threaded(make_model(algorithm).fit(features, target)).named_steps["model"]
+            parts = estimator.estimators_ if algorithm == "ENS" else [estimator]
+            for part in parts:
+                if "n_jobs" in part.get_params():
+                    self.assertIsNone(part.get_params()["n_jobs"], algorithm)
 
     def test_baseline_uses_training_means_and_rf_wins_ties(self):
         rows = [EXCEL_HEADERS] + [
@@ -214,16 +299,113 @@ class ModelTests(unittest.TestCase):
             def predict(self, features):
                 return [self.value] * len(features)
 
-        with patch("backend.training.make_model", side_effect=lambda algorithm: MeanModel()):
+        with (
+            patch("backend.training.make_model", side_effect=lambda algorithm: MeanModel()),
+            patch("backend.training.single_threaded", side_effect=lambda model: model),
+        ):
             _, records, report = train(balls, counts, "test", lambda *args, **kwargs: None)
         self.assertEqual(report["winners"], {"x": "RFx", "y": "RFy"})
-        self.assertEqual([count for count, _ in fitted], [4] * 20 + [5, 5])
+        # 五組各只有一顆球：已實測參數命中率沒有球可計分，不多訓練，也不給數字。
+        self.assertEqual([count for count, _ in fitted], [4] * 40 + [5, 5])
+        self.assertIsNone(report["seen_evaluation"])
         self.assertEqual(report["selection"]["RFx"], report["selection"]["baseline_x"])
+        self.assertEqual(report["selection"]["ENSx"], report["selection"]["baseline_x"])
         self.assertEqual(report["selection"]["RFy"], report["selection"]["baseline_y"])
         self.assertEqual(report["evaluation"], report["baseline_evaluation"])
         for record in records:
             self.assertEqual(record["baseline_x"], (15 - record["actual_x"]) / 4)
             self.assertEqual(record["baseline_y"], 2.0)
+
+    def test_seen_evaluation_never_scores_a_ball_the_model_saw(self):
+        """已實測參數命中率：每顆球由同組其他球訓練、沒看過這顆的模型來猜；整組只有一顆的球不計分。"""
+        features = np.asarray([[group, 5, 1, 50] for group in range(1, 7) for _ in range(5)] + [[20, 5, 1, 50]])
+        # 每組五球 X 為 2,2,3,4,4：拿掉任何一顆，剩下的仍連在一起，不會有離群球。Y 固定。
+        coordinates = np.asarray([(x, group % 5 + 1) for group in range(1, 7) for x in (2, 2, 3, 4, 4)] + [(3, 3)])
+        _, groups = np.unique(features, axis=0, return_inverse=True)
+        groups = groups.ravel()
+
+        for training, validation in seen_folds(groups):
+            self.assertFalse(np.intersect1d(training, validation).size)
+            # 同組五球平均分到五折：每折每組剛好一顆。
+            self.assertEqual(sorted(groups[validation][groups[validation] < 6].tolist()), list(range(6)))
+
+        stages = []
+        with patch("backend.training.make_model", side_effect=lambda algorithm: GroupMean()):
+            result = seen_evaluation(
+                features, coordinates, groups,
+                {"x": "RFx", "y": "RFy"}, lambda phase, *args, **kwargs: stages.append(phase),
+            )
+        self.assertEqual(set(stages), {"seen_validation"})
+        self.assertEqual(result["balls"], 30)
+        # 猜 X=k 那顆時只看得到同組另外四顆：(15-k)/4，差 1.25、0、1.25。若偷看到自己（五顆平均 3），平均偏差會是 0.8 而不是 1.0。
+        self.assertAlmostEqual(result["mean_distance"], 1.0)
+        # 只有 X=3 那顆猜中（3.25、2.75 都四捨五入成 3）。
+        self.assertAlmostEqual(result["same_cell"], 0.2)
+
+    def test_seen_evaluation_judges_outliers_without_the_held_out_ball(self):
+        """離群球每折只用教材判斷：考卷那顆球的落點不能決定哪些教材球被剔除。"""
+        # 第一組 X 為 1,1,4,4,4：五顆一起看時兩顆 1 是離群球。
+        # 但拿掉一顆 4 當考卷後，教材剩 1,1,4,4，兩群一樣大、無法判斷，不剔除，平均 2.5。
+        # 若用全部資料判斷，兩顆 1 一律被剔除，猜 4 的球會被猜成 4（偷看到考卷那顆在 4 那群）。
+        features = np.asarray([[1, 5, 1, 50]] * 5 + [[2, 5, 1, 50]] * 5)
+        coordinates = np.asarray([(x, 3) for x in (1, 1, 4, 4, 4)] + [(2, 3)] * 5)
+        _, groups = np.unique(features, axis=0, return_inverse=True)
+
+        with patch("backend.training.make_model", side_effect=lambda algorithm: GroupMean()):
+            result = seen_evaluation(
+                features, coordinates, groups.ravel(), {"x": "RFx", "y": "RFy"}, lambda *args, **kwargs: None,
+            )
+        # 考 X=1：教材 1,4,4,4，那顆 1 是離群球，猜 4，差 3。考 X=4：教材 1,1,4,4 不剔除，猜 2.5，差 1.5。
+        # 第一組 (3+3+1.5×3)/5 = 2.1；第二組全中。偷看的話第一組只有 (3+3)/5 = 1.2，同格 0.8。
+        self.assertAlmostEqual(result["mean_distance"], (3 + 3 + 1.5 * 3) / 10)
+        self.assertAlmostEqual(result["same_cell"], 0.5)
+
+    def test_old_reports_hide_the_inflated_seen_rate(self):
+        """版本 4 的已實測命中率是拿訓練球回測，偏高，單球預測不顯示；版本 5 起照常顯示。"""
+        seen = {"balls": 10, "same_cell": 0.9, "within_one": 1.0, "mean_distance": 0.2}
+        self.assertIsNone(reliability({"report_version": 4, "seen_evaluation": seen}, True))
+        self.assertEqual(reliability({"report_version": 5, "seen_evaluation": seen}, True), seen)
+
+    def test_validity_model_learns_which_settings_fly_out(self):
+        """強度高的設定全是無效球時，有效球機率要明顯偏低，且五折以四參數分組。"""
+        rows = [EXCEL_HEADERS] + [
+            ("測試", angle, 5, 1, strength, *(["飛出台面"] * 5 if strength > 50 else ["(3,3)"] * 5))
+            for angle in range(1, 11) for strength in (10, 20, 80, 90)
+        ]
+        balls, _ = read_excel([ExcelSource(1, "有效率.xlsx", io.BytesIO(workbook_bytes(rows)))], lambda *args: None)
+        stages = []
+        with patch("backend.training.TREE_COUNT", 20):
+            model, summary = train_validity(balls, lambda phase, *args, **kwargs: stages.append(phase))
+        self.assertEqual(set(stages), {"validity"})
+        self.assertTrue(summary["available"])
+        self.assertEqual((summary["balls"], summary["groups"]), (200, 40))
+        self.assertAlmostEqual(summary["valid_rate"], 0.5)
+        self.assertGreater(summary["accuracy"], 0.9)
+        self.assertLess(summary["brier"], summary["baseline_brier"])
+        self.assertLess(valid_probability(model, [[5, 5, 1, 90]])[0], 0.2)
+        self.assertGreater(valid_probability(model, [[5, 5, 1, 10]])[0], 0.8)
+
+    def test_validity_model_needs_both_outcomes_and_five_settings(self):
+        rows = [EXCEL_HEADERS] + [("測試", angle, 2, 3, 4, "(1,2)") for angle in range(1, 6)]
+        balls, _ = read_excel([ExcelSource(1, "全有效.xlsx", io.BytesIO(workbook_bytes(rows)))], lambda *args: None)
+        model, summary = train_validity(balls, lambda *args, **kwargs: None)
+        self.assertIsNone(model)
+        self.assertEqual(summary, {"available": False, "reason": "這批資料沒有無效球，無法學習哪些參數容易發出無效球。"})
+        rows = [EXCEL_HEADERS] + [("測試", angle, 2, 3, 4, "(1,2)", "未過網") for angle in range(1, 5)]
+        balls, _ = read_excel([ExcelSource(1, "組數不足.xlsx", io.BytesIO(workbook_bytes(rows)))], lambda *args: None)
+        self.assertIn("少於五組", train_validity(balls, lambda *args, **kwargs: None)[1]["reason"])
+
+    def test_validity_summary_bands_and_single_class_model(self):
+        labels = np.array([0, 0, 1, 1, 1])
+        summary = summarize_validity(labels, np.array([0.1, 0.3, 0.6, 0.9, 1.0]), np.full(5, 0.6))
+        self.assertEqual(
+            [(band["balls"], band["valid_balls"]) for band in summary["bands"]],
+            [(1, 0), (1, 0), (1, 1), (2, 2)],
+        )
+        self.assertEqual((summary["accuracy"], summary["baseline_accuracy"], summary["auc"]), (1.0, 0.6, 1.0))
+        self.assertAlmostEqual(summary["baseline_brier"], 0.24)
+        only_invalid = make_validity_model().fit([[n, 5, n, 10] for n in range(1, 6)], [0] * 5)
+        self.assertEqual(valid_probability(only_invalid, [[1, 5, 1, 10]]).tolist(), [0.0])
 
     def test_errors_and_fold_weighting(self):
         folds = [[{
@@ -238,8 +420,6 @@ class ModelTests(unittest.TestCase):
         self.assertAlmostEqual(errors["dx"], 0.6)
         self.assertEqual(errors["dy"], 1.0)
         self.assertAlmostEqual(errors["distance"], 1.36 ** 0.5)
-        self.assertIsNone(compare_landing((2.6, 4.0), None))
-        self.assertEqual(compare_landing((2.6, 4.0), (0, 0))["message"], "實測為無效球，無座標可比對")
 
 
 async def request(app, method, path, *, body=b"", content_type=b"application/json"):
@@ -299,7 +479,7 @@ class APITests(unittest.IsolatedAsyncioTestCase):
             app.state.published = PublishedRun(report, {"x": FixedAxis(2.6), "y": FixedAxis(4.0)})
             with (
                 patch("backend.app.train", side_effect=AssertionError("評估進入了訓練")),
-                patch("backend.app.save_uploads", side_effect=AssertionError("評估發布了訓練檔")),
+                patch("backend.app.stage_training_files", side_effect=AssertionError("評估保存了訓練檔")),
                 patch("backend.app.publish", side_effect=AssertionError("評估發布了模型")),
             ):
                 status, result = await request(app, "POST", endpoint, **multipart(files))
@@ -313,16 +493,16 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     self.assertAlmostEqual(result["evaluation"]["y"][key], 1.0)
                 for metric in ("mean_distance", "rmse_distance"):
                     self.assertAlmostEqual(result["evaluation"][metric], 1.36 ** 0.5)
+                self.assertEqual(result["hits"], {"same_cell": 0, "within_one": 0})
+                self.assertEqual((result["seen_balls"], result["unseen"]), (0, None))
                 self.assertEqual(await request(app, "GET", "/api/reports/latest"), (200, report))
                 status, prediction = await request(
-                    app, "POST", "/api/predict",
-                    body=b'{"angle":1,"position":2,"spin":3,"strength":4,"measured":{"status":"valid","x":2,"y":3}}',
+                    app, "POST", "/api/predict", body=b'{"angle":1,"position":2,"spin":3,"strength":4}',
                 )
-                self.assertEqual((status, prediction["x"], prediction["y"]), (200, 2.6, 4.0))
-                self.assertIsInstance(prediction["y"], float)
-                self.assertAlmostEqual(prediction["comparison"]["absolute_error_x"], 0.6)
-                self.assertEqual(prediction["comparison"]["absolute_error_y"], 1.0)
-                self.assertAlmostEqual(prediction["comparison"]["distance"], 1.36 ** 0.5)
+                self.assertEqual((status, prediction), (200, {
+                    "run_id": "test-run", "x": 2.6, "y": 4.0, "valid_probability": None,
+                    "measured": [], "reliability": None,
+                }))
                 self.assertEqual((await request(app, "POST", endpoint, **multipart(files * 2)))[0], 400)
 
             def evaluate_during_publication(published, _source):
@@ -334,6 +514,32 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     await request(app, "POST", endpoint, **multipart(files)),
                     (409, {"error": "正式模型已更新，請重新執行獨立測試。"}),
                 )
+
+    async def test_evaluation_flags_settings_used_in_training(self):
+        """已用於訓練的四參數會被標出，並另外計算從未訓練過的球。"""
+        class FixedAxis:
+            def __init__(self, value):
+                self.value = value
+
+            def predict(self, features):
+                return [self.value] * len(features)
+
+        models = {"x": FixedAxis(2.2), "y": FixedAxis(3.1)}
+        rows = [EXCEL_HEADERS, ("看過", 1, 2, 3, 4, "(2,3)", "(2,3)"), ("沒看過", 9, 2, 3, 4, "(4,3)", "(2,3)", "(2,3)")]
+        files = [("混合.xlsx", workbook_bytes(rows))]
+        app = create_app(self.root)
+        async with app.router.lifespan_context(app):
+            for settings, seen, unseen in [
+                (frozenset(), 0, None),
+                (frozenset({(1, 2, 3, 4)}), 2, {"balls": 3, "same_cell": 2, "within_one": 2}),
+                (frozenset({(1, 2, 3, 4), (9, 2, 3, 4)}), 5, None),
+            ]:
+                with self.subTest(seen=seen):
+                    app.state.published = PublishedRun({"run_id": "test-run"}, models, settings)
+                    status, result = await request(app, "POST", "/api/evaluation", **multipart(files))
+                    self.assertEqual(status, 200)
+                    self.assertEqual(result["hits"], {"same_cell": 4, "within_one": 4})
+                    self.assertEqual((result["seen_balls"], result["unseen"]), (seen, unseen))
 
     async def test_zero_valid_evaluation_reports_counts(self):
         app = create_app(self.root)
@@ -367,58 +573,42 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await request(app, "POST", "/api/training", **multipart(files)))[0], 202)
                 await app.state.task
                 status, job = await request(app, "GET", "/api/training/status")
-                self.assertEqual((status, job["task_type"], job["status"]), (200, "regression", "failed"))
+                self.assertEqual((status, job["status"]), (200, "failed"))
                 self.assertIn(message, job["message"])
                 counts = job["counts"]
                 self.assertEqual((counts["training_balls"], counts["training_groups"]), expected)
                 self.assertEqual((counts["valid_balls"], counts["missing_balls"]), (expected[0], 3))
 
-    async def test_old_report_and_states_are_ignored(self):
+    async def test_old_report_version_is_not_loaded(self):
+        """舊版報表不載入，重新訓練後可正常使用。"""
         artifacts = self.root / "artifacts"
         run_id = str(uuid4())
         bundle = artifacts / run_id
         bundle.mkdir(parents=True)
-        status_path = artifacts / "training_status.json"
-        write_json(artifacts / "latest_success.json", {"run_id": run_id})
-        write_json(bundle / "report.json", {"run_id": run_id, "obsolete_format": True})
-        save_uploads(self.root, run_id, [("舊分類.xlsx", io.BytesIO(b"old data"))])
-        for status in ("completed", "failed", "running", "uploading"):
-            with self.subTest(status=status):
-                write_json(status_path, {
-                    "run_id": run_id, "status": status, "phase": status, "message": "舊分類任務訊息",
-                })
-                app = create_app(self.root)
-                with (
-                    patch("backend.storage.joblib.load") as load,
-                    self.assertLogs("backend.storage", level="INFO") as info,
-                ):
-                    async with app.router.lifespan_context(app):
-                        _, job = await request(app, "GET", "/api/training/status")
-                        self.assertEqual((job["status"], job["message"], job["uploaded_files"]), ("idle", "", []))
-                        self.assertIsNone(job["latest_success_run_id"])
-                        self.assertEqual((await request(app, "GET", "/api/reports/latest"))[0], 404)
-                    load.assert_not_called()
-                self.assertEqual(len(info.output), 1)
+        write_json(artifacts / "latest_success.json", {"run_id": run_id, "training_files": []})
+        write_json(bundle / "report.json", {"run_id": run_id, "report_version": 1})
+        app = create_app(self.root)
+        with patch("backend.storage.joblib.load") as load, self.assertLogs("backend.app", level="ERROR") as logs:
+            async with app.router.lifespan_context(app):
+                _, job = await request(app, "GET", "/api/training/status")
+                self.assertEqual((job["status"], job["latest_success_run_id"]), ("idle", None))
+                self.assertEqual((await request(app, "GET", "/api/reports/latest"))[0], 404)
+            load.assert_not_called()
+        self.assertIn("請重新訓練", logs.output[0])
         rows = [EXCEL_HEADERS] + [("新資料", angle, 2, 3, 4, "(1,2)") for angle in range(1, 6)]
         app = create_app(self.root)
-        async with app.router.lifespan_context(app):
-            with self.assertNoLogs("backend.app", level="ERROR"), patch("backend.training.TREE_COUNT", 2):
-                status, new_job = await request(app, "POST", "/api/training", **multipart([
-                    ("更新迴歸版.xlsx", workbook_bytes(rows)),
-                ]))
-                self.assertEqual(status, 202)
-                await app.state.task
-            _, report = await request(app, "GET", "/api/reports/latest")
-            self.assertEqual((report["task_type"], report["run_id"]), ("regression", new_job["run_id"]))
-            self.assertTrue(bundle.joinpath("report.json").is_file())
-        write_json(status_path, {
-            "run_id": run_id, "status": "running", "phase": "cross_validation", "message": "舊分類任務訊息",
-        })
+        with self.assertLogs("backend.app", level="ERROR"):
+            async with app.router.lifespan_context(app):
+                with patch("backend.training.TREE_COUNT", 2):
+                    status, new_job = await request(app, "POST", "/api/training", **multipart([
+                        ("重新訓練.xlsx", workbook_bytes(rows)),
+                    ]))
+                    self.assertEqual(status, 202)
+                    await app.state.task
+                _, report = await request(app, "GET", "/api/reports/latest")
+                self.assertEqual((report["report_version"], report["run_id"]), (5, new_job["run_id"]))
         restarted = create_app(self.root)
         async with restarted.router.lifespan_context(restarted):
-            _, job = await request(restarted, "GET", "/api/training/status")
-            self.assertEqual((job["status"], job["message"]), ("idle", ""))
-            self.assertEqual(job["latest_success_run_id"], new_job["run_id"])
             self.assertEqual(await request(restarted, "GET", "/api/reports/latest"), (200, report))
 
     async def test_invalid_regression_metadata_precedes_joblib_loading(self):
@@ -435,42 +625,8 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 _, status = await request(app, "GET", "/api/training/status")
                 self.assertEqual(status["status"], "idle")
             load.assert_not_called()
-        self.assertIn("不支援的迴歸報表版本", logs.output[0])
+        self.assertIn("不支援的報表版本", logs.output[0])
 
-
-    async def test_uploaded_filenames_survive_restart(self):
-        """既有批次、新上傳和重啟後都能回傳已保存的原檔名。"""
-        with tempfile.TemporaryDirectory(dir=RUNTIME) as directory:
-            root = Path(directory)
-            run_id = str(uuid4())
-            status_file = root / "artifacts" / "training_status.json"
-            status_file.parent.mkdir()
-            save_uploads(root, run_id, [("舊資料.xlsx", io.BytesIO(b"old data"))])
-            write_json(status_file, {
-                "run_id": run_id, "task_type": "regression", "status": "completed", "phase": "completed", "message": "訓練完成",
-            })
-
-            endpoint = "/api/training/status"
-            app = create_app(root)
-            async with app.router.lifespan_context(app):
-                status, job = await request(app, "GET", endpoint)
-                self.assertEqual((status, job["uploaded_files"]), (200, ["舊資料.xlsx"]))
-
-                new_files = [("新資料.xlsx", b"invalid Excel"), ("新資料.xlsx", b"another file")]
-                status, job = await request(app, "POST", "/api/training", **multipart(new_files))
-                expected = [filename for filename, _ in new_files]
-                self.assertEqual((status, job["uploaded_files"]), (202, expected))
-                await app.state.task
-                _, job = await request(app, "GET", endpoint)
-                self.assertEqual((job["status"], job["uploaded_files"]), ("failed", expected))
-
-                status, _ = await request(app, "POST", "/api/training", **multipart([]))
-                self.assertEqual(status, 400)
-
-            restarted = create_app(root)
-            async with restarted.router.lifespan_context(restarted):
-                _, job = await request(restarted, "GET", endpoint)
-                self.assertEqual(job["uploaded_files"], expected)
 
     async def test_upload_train_restart_and_preserve_previous_success(self):
         """驗證多檔訓練、重啟載入與失敗時保留正式成果。"""
@@ -508,7 +664,6 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(single_report["data"]["training_balls"], 45)
                     self.assertEqual(single_report["data"]["training_groups"], 15)
-                    self.assertEqual(len(single_report["data"]["sources"]), 1)
 
                     self.assertEqual(single_task["saved_training_files"], [])
                     self.assertEqual(
@@ -532,16 +687,31 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((status, report["run_id"]), (200, run_id))
                 self.assertEqual(report["data"]["training_balls"], 180)
                 self.assertEqual(report["data"]["training_groups"], 15)
+                self.assertIsInstance(report["data"]["outlier_balls"], int)
+                for counts in report["split"]["folds"].values():
+                    self.assertLessEqual(counts["fitted_balls"], counts["training_balls"])
                 keys = ("total_balls", "valid_balls", "invalid_balls", "missing_balls")
                 self.assertEqual([report["data"][key] for key in keys], [300, 180, 60, 60])
-                self.assertEqual((report["task_type"], report["report_version"]), ("regression", 1))
+                self.assertEqual(report["report_version"], 5)
+                seen = report["seen_evaluation"]
+                self.assertEqual(seen["balls"], 180)
+                self.assertTrue(0 <= seen["same_cell"] <= seen["within_one"] <= 1)
+                validity = report["validity"]
+                self.assertTrue(validity["available"])
+                self.assertEqual((validity["balls"], validity["groups"]), (240, 15))
+                self.assertEqual(sum(band["balls"] for band in validity["bands"]), 240)
+                self.assertEqual(sum(band["valid_balls"] for band in validity["bands"]), 180)
+                self.assertTrue((root / "artifacts" / run_id / "model_valid.joblib").is_file())
+                self.assertEqual(set(report["selection"]), {
+                    *(f"{name}{axis}" for name in ("RF", "ET", "HGB", "MLP", "ENS") for axis in "xy"),
+                    "baseline_x", "baseline_y",
+                })
                 self.assertEqual(report["evaluation"]["balls"], 180)
                 matrix = report["data_summary"]["pearson"]["matrix"]
                 for index in (1, 2, 3):
                     self.assertTrue(all(value is None for value in matrix[index]))
                     self.assertTrue(all(row[index] is None for row in matrix))
                 self.assertEqual([matrix[i][i] for i in (0, 4, 5)], [1.0, 1.0, 1.0])
-                self.assertEqual(len(report["data"]["sources"]), 4)
                 with (root / "artifacts" / run_id / "fold_predictions.csv").open(
                     encoding="utf-8-sig", newline=""
                 ) as stream:
@@ -578,6 +748,9 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                     body=input_values.replace(b"13.0", b"13.000000000000001"),
                 )
                 self.assertEqual((status, error["field"]), (422, "仰角角度"))
+                status, tested = await request(app, "POST", "/api/evaluation", **multipart(files[:1]))
+                self.assertEqual(status, 200)
+                self.assertEqual((tested["seen_balls"], tested["unseen"]), (tested["evaluation"]["balls"], None))
                 broken = [*files[:2], ("壞檔.xlsx", b"bad data")]
                 self.assertEqual(
                     (await request(app, "POST", "/api/training", **multipart(broken)))[0], 202,
@@ -625,5 +798,15 @@ class APITests(unittest.IsolatedAsyncioTestCase):
                 )
                 status, result = await request(restarted, "POST", "/api/predict", body=input_values)
                 self.assertEqual(
-                    (status, result["run_id"], result["comparison"]), (200, run_id, None),
+                    (status, set(result), result["run_id"]),
+                    (200, {"run_id", "x", "y", "valid_probability", "measured", "reliability"}, run_id),
                 )
+                # (13,2,3,4) 在四份檔案各實測一次：每次 (1,1) 兩球、(2,2) 一球。
+                self.assertEqual(result["measured"], [{"x": 1, "y": 1, "balls": 8}, {"x": 2, "y": 2, "balls": 4}])
+                self.assertEqual(result["reliability"], report["seen_evaluation"])
+                status, unseen = await request(
+                    restarted, "POST", "/api/predict", body=b'{"angle":20,"position":2,"spin":3,"strength":4}',
+                )
+                self.assertEqual((status, unseen["measured"]), (200, []))
+                self.assertEqual(unseen["reliability"]["balls"], report["evaluation"]["balls"])
+                self.assertTrue(0 <= result["valid_probability"] <= 1)

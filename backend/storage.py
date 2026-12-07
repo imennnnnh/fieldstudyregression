@@ -1,8 +1,7 @@
 import csv
 import json
-import logging
 import shutil
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import file_digest
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -10,22 +9,30 @@ from uuid import UUID
 
 import joblib
 import sklearn
-from sklearn.base import is_regressor
+from sklearn.base import is_classifier, is_regressor
 from sklearn.utils.validation import check_is_fitted
 
 from .excel_loader import PARAMETER_KEYS, ExcelSource
-from .training import validation_hits
 
 
-TASK_TYPE = "regression"
-REPORT_VERSION = 1
-LOGGER = logging.getLogger(__name__)
+# 版本 2：模型內含旋球角度與交互特徵轉換，候選加入梯度提升樹及三模型平均。
+# 版本 3：另加有效球機率模型。版本 2 仍可載入，只是沒有有效球機率。
+# 版本 4：候選加入 MLP，模型平均改為四者；報表另記已實測參數的命中率。舊版仍可載入。
+# 版本 5：已實測參數的命中率改用逐球五折（不再拿訓練球回測，舊算法偏高）。
+REPORT_VERSION = 5
+SUPPORTED_REPORT_VERSIONS = {2, 3, 4, 5}
+# 從這一版起，報表的 seen_evaluation 才是沒看過該球的成績；更舊的版本不拿來給使用者看。
+HONEST_SEEN_EVALUATION_VERSION = 5
 
 
 @dataclass(frozen=True)
 class PublishedRun:
     report: dict
     models: dict
+    # 訓練用過的四參數組合，獨立測試時用來提醒「這些球模型已經看過」。
+    settings: frozenset = frozenset()
+    # 每組四參數實測過的有效落點，單球預測時列出給使用者對照。
+    measured: dict = field(default_factory=dict)
 
     @property
     def run_id(self):
@@ -81,60 +88,17 @@ def save_uploads(data_dir, run_id, files):
     return sources
 
 
-def load_upload_manifest(data_dir, run_id):
-    try:
-        directory = data_dir / "uploads" / str(UUID(str(run_id)))
-        manifest = read_json(directory / "sources.json")
-    except (OSError, ValueError):
-        return []
-    if not isinstance(manifest, list):
-        return []
-    return [
-        source for source in manifest
-        if isinstance(source, dict) and isinstance(source.get("filename"), str)
-    ]
-
-
-def load_uploaded_filenames(data_dir, run_id):
-    """讀取既有訓練批次的上傳原檔名。"""
-    return [source["filename"] for source in load_upload_manifest(data_dir, run_id)]
-
-
 def with_training_files(pointer, files):
     return {**pointer, "training_files": [asdict(file) for file in files]}
 
 
-def load_training_files(data_dir, artifacts, published):
-    """只從正式模型的成功批次移轉舊檔。持久保存的空清單同樣有效。"""
+def load_training_files(artifacts):
+    """讀取下次訓練要沿用的已保存檔案清單。"""
     pointer_path = artifacts / "latest_success.json"
     if not pointer_path.is_file():
         return []
     pointer = read_json(pointer_path)
-    if "training_files" in pointer:
-        return [TrainingFile(**file) for file in pointer["training_files"]]
-    if published is None:
-        return []
-
-    files = []
-    seen = set()
-    sources = published.report["data"].get("sources") or load_upload_manifest(data_dir, published.run_id)
-    for source in sources:
-        file = TrainingFile(source["filename"], published.run_id, source["file_id"])
-        path = file.path(data_dir)
-        if not path.is_file():
-            files.append(file)
-            continue
-        try:
-            with path.open("rb") as stream:
-                digest = file_digest(stream, "sha256").hexdigest()
-        except FileNotFoundError:
-            files.append(file)
-            continue
-        if digest not in seen:
-            seen.add(digest)
-            files.append(replace(file, sha256=digest))
-    write_json(pointer_path, with_training_files(pointer, files))
-    return files
+    return [TrainingFile(**file) for file in pointer.get("training_files", [])]
 
 
 def clear_training_files(artifacts):
@@ -184,39 +148,43 @@ def stage_training_files(data_dir, run_id, saved_files, uploads):
     return files, sources, [file.filename for file in new_files]
 
 
-def load_bundle(directory, run_id, *, skip_legacy=False):
+def load_bundle(directory, run_id):
     report = read_json(directory / "report.json")
     if not isinstance(report, dict):
         raise ValueError("訓練報表須為 JSON 物件。")
-    if report.get("task_type") != TASK_TYPE:
-        if skip_legacy:
-            LOGGER.info("Skipping legacy training report for run %s", run_id)
-            return None
-        raise ValueError("訓練報表的任務類型不符。")
-    if type(report.get("report_version")) is not int or report["report_version"] != REPORT_VERSION:
-        raise ValueError(f"不支援的迴歸報表版本（{report.get('report_version')}）。")
+    if type(report.get("report_version")) is not int or report["report_version"] not in SUPPORTED_REPORT_VERSIONS:
+        raise ValueError(f"不支援的報表版本（{report.get('report_version')}），請重新訓練。")
     if report["run_id"] != run_id or report["scikit_learn_version"] != sklearn.__version__:
         raise ValueError("訓練批次或 scikit-learn 版本不符。")
     with (directory / "fold_predictions.csv").open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         if "ball_id" not in (reader.fieldnames or []):
             raise ValueError("逐折驗證紀錄不完整。")
-        if "validation_hits" not in report:
-            rows = list(reader)
-            report["validation_hits"] = validation_hits(rows)
-            ball_ids = [row["ball_id"] for row in rows]
-        else:
-            ball_ids = [row["ball_id"] for row in reader]
+        rows = list(reader)
+        ball_ids = [row["ball_id"] for row in rows]
+        measured = {}
+        for row in rows:
+            parameters = tuple(int(row[key]) for key in PARAMETER_KEYS)
+            measured.setdefault(parameters, []).append((int(row["actual_x"]), int(row["actual_y"])))
+        settings = frozenset(measured)
         if len(ball_ids) != report["data"]["training_balls"] or len(set(ball_ids)) != len(ball_ids) or not all(ball_ids):
             raise ValueError("逐折驗證紀錄的球數或唯一球號不符。")
     models = {axis: joblib.load(directory / f"model_{axis}.joblib") for axis in "xy"}
     for axis, model in models.items():
         if not is_regressor(model):
             raise ValueError(f"{axis.upper()} 軸模型須為迴歸模型。")
-        check_is_fitted(model, attributes=["n_features_in_", "estimators_"])
+        check_is_fitted(model)
         if model.n_features_in_ != len(PARAMETER_KEYS):
             raise ValueError(f"{axis.upper()} 軸模型的輸入參數數目不符。")
-    return PublishedRun(report, models)
+    if (report.get("validity") or {}).get("available"):
+        model = joblib.load(directory / "model_valid.joblib")
+        if not is_classifier(model):
+            raise ValueError("有效球機率模型須為分類模型。")
+        check_is_fitted(model)
+        if model.n_features_in_ != len(PARAMETER_KEYS) or not set(model.classes_) <= {0, 1}:
+            raise ValueError("有效球機率模型的輸入參數或類別不符。")
+        models["valid"] = model
+    return PublishedRun(report, models, settings, measured)
 
 
 def publish(artifacts, run_id, models, records, report, training_files):
@@ -232,7 +200,6 @@ def publish(artifacts, run_id, models, records, report, training_files):
             writer.writerows(records)
         write_json(bundle / "report.json", {
             **report,
-            "task_type": TASK_TYPE,
             "report_version": REPORT_VERSION,
             "scikit_learn_version": sklearn.__version__,
         })
@@ -240,7 +207,26 @@ def publish(artifacts, run_id, models, records, report, training_files):
         bundle.rename(artifacts / run_id)
     # 同一次原子替換提交模型和訓練清單，重啟時兩者會來自同一批次。
     write_json(artifacts / "latest_success.json", with_training_files({"run_id": run_id}, training_files))
+    prune_old_runs(artifacts, run_id)
     return published
+
+
+# 每份模型約 30MB，只保留最近幾份（含正式模型），避免硬碟越用越滿。
+KEEP_RUNS = 3
+
+
+def prune_old_runs(artifacts, current_run_id):
+    """刪除較舊的模型資料夾；只動以 run_id 命名的資料夾，刪不掉時留到下次再試。"""
+    runs = []
+    for path in artifacts.iterdir():
+        try:
+            if path.is_dir() and str(UUID(path.name)) == path.name:
+                runs.append(path)
+        except ValueError:
+            continue
+    runs.sort(key=lambda path: (path.name == current_run_id, path.stat().st_mtime), reverse=True)
+    for path in runs[KEEP_RUNS:]:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def load_latest(artifacts):
@@ -251,4 +237,4 @@ def load_latest(artifacts):
     if run_id is None:
         return None
     run_id = str(UUID(run_id))
-    return load_bundle(artifacts / run_id, run_id, skip_legacy=True)
+    return load_bundle(artifacts / run_id, run_id)

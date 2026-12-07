@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from collections import Counter
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path, PureWindowsPath
@@ -19,10 +20,10 @@ from starlette.staticfiles import StaticFiles
 from .evaluation import evaluate_test_workbook
 from .excel_loader import PARAMETERS, DataError, ExcelSource, parse_integer, read_excel
 from .storage import (
-    TASK_TYPE, clear_training_files, load_latest, load_training_files,
-    load_uploaded_filenames, publish, read_json, stage_training_files, write_json,
+    HONEST_SEEN_EVALUATION_VERSION, clear_training_files, load_latest, load_training_files, publish, read_json,
+    stage_training_files, write_json,
 )
-from .training import TrainingError, is_valid, landing_errors, train
+from .training import TrainingError, train, valid_probability
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,12 +35,10 @@ TRAINING_FILES_ERROR = "無法載入已保存的訓練檔案，請查看後端�
 
 def update_job(state, status, phase, message, **details):
     """更新目前訓練任務，並嘗試保存狀態。"""
-    for field in ("counts", "uploaded_files"):
-        if field in state.job:
-            details.setdefault(field, state.job[field])
+    if "counts" in state.job:
+        details.setdefault("counts", state.job["counts"])
     state.job = {
         "run_id": state.job["run_id"],
-        "task_type": TASK_TYPE,
         "status": status, "phase": phase, "message": message,
         **details,
     }
@@ -71,35 +70,20 @@ def create_app(data_dir=ROOT / "data"):
 
         state.training_files = None
         try:
-            state.training_files = await run_in_threadpool(
-                load_training_files, state.data_dir, state.artifacts, state.published,
-            )
+            state.training_files = await run_in_threadpool(load_training_files, state.artifacts)
         except (OSError, ValueError, TypeError, KeyError):
             LOGGER.exception("Could not load the saved training files")
 
-        state.job = {
-            "run_id": None, "task_type": TASK_TYPE,
-            "status": "idle", "phase": None, "message": "",
-        }
+        state.job = {"run_id": None, "status": "idle", "phase": None, "message": ""}
         status_path = state.artifacts / "training_status.json"
         if status_path.is_file():
             try:
                 saved = read_json(status_path)
-                if not isinstance(saved, dict):
+                if not isinstance(saved, dict) or not {"run_id", "status", "phase", "message"} <= saved.keys():
                     raise ValueError("Invalid training status")
-                if saved.get("task_type") == TASK_TYPE:
-                    if not {"run_id", "status", "phase", "message"} <= saved.keys():
-                        raise ValueError("Invalid regression training status")
-                    state.job = saved
+                state.job = saved
             except (OSError, ValueError):
                 LOGGER.exception("Could not load training status")
-        uploaded_files = await run_in_threadpool(
-            load_uploaded_filenames, state.data_dir, state.job["run_id"],
-        ) or state.job.get("uploaded_files")
-        if not uploaded_files and state.published:
-            sources = state.published.report.get("data", {}).get("sources", [])
-            uploaded_files = [source["filename"] for source in sources]
-        state.job["uploaded_files"] = uploaded_files or []
         if state.job["status"] in ACTIVE_STATUSES:
             if state.published and state.published.run_id == state.job["run_id"]:
                 update_job(state, "completed", "completed", "訓練完成")
@@ -136,7 +120,8 @@ async def http_error(_request, error):
 
 async def homepage(_request):
     """提供桌球落點預測系統的前端頁面。"""
-    return FileResponse(FRONTEND / "index.html")
+    # 首頁每次都向伺服器確認，前端更新後瀏覽器才會拿到新的 ?v= 版本號，不會沿用舊的 app.js。
+    return FileResponse(FRONTEND / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 def job_payload(state):
@@ -164,7 +149,7 @@ async def start_training(request):
 
     run_id = str(uuid4())
     previous_job = state.job
-    state.job = {"run_id": run_id, "uploaded_files": state.job["uploaded_files"]}
+    state.job = {"run_id": run_id}
     update_job(state, "uploading", "uploading", "接收訓練用 Excel")
     try:
         async with request.form(max_files=float("inf"), max_fields=0) as form:
@@ -197,10 +182,7 @@ async def start_training(request):
         persist_job(state)
         raise HTTPException(409, "沒有新增的訓練檔案")
 
-    update_job(
-        state, "running", "reading", "準備讀取 Excel",
-        uploaded_files=new_filenames,
-    )
+    update_job(state, "running", "reading", "準備讀取 Excel")
     state.task = asyncio.create_task(train_in_background(state, run_id, sources, training_files))
     return JSONResponse(job_payload(state), status_code=202)
 
@@ -301,42 +283,36 @@ async def evaluate_model(request):
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
-def parse_measured(measured):
-    """將單球表單的實測狀態轉為座標或空值。"""
-    if measured is None:
-        return None
-    if isinstance(measured, dict):
-        status = measured.get("status")
-        if status == "unfilled":
+def reliability(report, measured):
+    """依這組參數有沒有實測過，回傳同類預測過去的命中率，讓使用者知道這個預測能信幾分。"""
+    if measured:
+        # 版本 5 之前的已實測命中率是拿訓練球回測，偏高，寧可不顯示。
+        if report.get("report_version", 0) < HONEST_SEEN_EVALUATION_VERSION:
             return None
-        if status == "invalid":
-            return (0, 0)
-        if status == "valid":
-            return tuple(
-                parse_integer(measured.get(axis), f"實測 {axis.upper()}", 5) for axis in "xy"
-            )
-    raise DataError("實測狀態須為未填、有效球或無效球。", field="measured")
-
-
-def compare_landing(predicted, measured):
-    """有有效實測座標時，計算兩軸絕對誤差與整球距離。"""
-    if measured is None:
+        return report.get("seen_evaluation")
+    evaluation, hits = report.get("evaluation"), report.get("validation_hits")
+    if not evaluation or not hits:
         return None
-    if not is_valid(measured):
-        return {"status": "invalid", "message": "實測為無效球，無座標可比對"}
-    errors = landing_errors(measured, predicted)
+    balls = evaluation["balls"]
     return {
-        "status": "valid", "measured": measured, "absolute_error_x": abs(errors["dx"]),
-        "absolute_error_y": abs(errors["dy"]), "distance": errors["distance"],
+        "balls": balls,
+        "same_cell": hits["same_cell"] / balls,
+        "within_one": hits["within_one"] / balls,
+        "mean_distance": evaluation["mean_distance"],
     }
 
 
-def predict(published, parameters, measured):
-    """以正式 X、Y 模型產生單球預測。"""
-    landing = tuple(float(published.models[axis].predict([parameters])[0]) for axis in "xy")
+def predict(published, parameters):
+    """以正式 X、Y 模型產生單球預測；附上有效球機率、這組參數的實測落點及預測可信度。"""
+    x, y = (float(published.models[axis].predict([parameters])[0]) for axis in "xy")
+    validity_model = published.models.get("valid")
+    probability = None if validity_model is None else float(valid_probability(validity_model, [parameters])[0])
+    landings = published.measured.get(parameters, [])
+    cells = Counter(landings).most_common()
     return {
-        "run_id": published.run_id, "x": landing[0], "y": landing[1],
-        "comparison": compare_landing(landing, measured),
+        "run_id": published.run_id, "x": x, "y": y, "valid_probability": probability,
+        "measured": [{"x": cell[0], "y": cell[1], "balls": balls} for cell, balls in cells],
+        "reliability": reliability(published.report, bool(landings)),
     }
 
 
@@ -356,10 +332,9 @@ async def predict_landing(request):
             parse_integer(payload.get(key), label, maximum)
             for key, label, maximum in PARAMETERS
         )
-        measured = parse_measured(payload.get("measured"))
     except DataError as error:
         return JSONResponse({"error": str(error), **error.details}, status_code=422)
-    result = await run_in_threadpool(predict, published, parameters, measured)
+    result = await run_in_threadpool(predict, published, parameters)
     return JSONResponse(result)
 
 

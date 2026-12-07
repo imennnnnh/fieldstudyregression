@@ -149,7 +149,6 @@ def read_excel(sources, progress):
     """合併來源的逐球紀錄並回傳實測球數統計。"""
     balls = []
     counts = dict(total_balls=0, valid_balls=0, invalid_balls=0, missing_balls=0)
-    used_sources = []
     for source in sources:
         progress("reading", f"讀取並驗證「{source.filename}」")
         try:
@@ -172,9 +171,4 @@ def read_excel(sources, progress):
                 f"「{source.filename}」找不到包含 10 個必要欄位的工作表。",
                 file=source.filename,
             )
-        used_sources.append({
-            "file_id": source.file_id,
-            "filename": source.filename,
-            "sheets": sheets,
-        })
-    return balls, {**counts, "sources": used_sources}
+    return balls, counts
