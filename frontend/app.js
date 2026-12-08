@@ -1431,6 +1431,42 @@ predictionForm.addEventListener("input", () => {
   showStatus("prediction-status", "請按「預測落點」更新結果。");
 });
 
+// 改了數字就清掉先前的範圍錯誤提示
+predictionForm.addEventListener("input", (event) => {
+  if (event.target instanceof HTMLInputElement) event.target.setCustomValidity("");
+});
+
+// 在參數欄按 Enter 只跳到下一格（Shift+Enter 回上一格），最後一格再按 Enter 才移到「預測落點」按鈕；
+// 數字不在範圍內（或空白、非整數）時卡在原格，提示正確範圍，填對才能往下
+predictionForm.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing || !(event.target instanceof HTMLInputElement)) return;
+  const inputs = [...predictionForm.querySelectorAll("input")];
+  const index = inputs.indexOf(event.target);
+  if (index < 0) return;
+  event.preventDefault();
+  const current = event.target;
+  current.setCustomValidity("");
+  if (!event.shiftKey && !current.checkValidity()) {
+    current.setCustomValidity(`請輸入 ${current.min}–${current.max} 的整數`);
+    current.reportValidity();
+    current.select();
+    return;
+  }
+  const next = inputs[index + (event.shiftKey ? -1 : 1)];
+  if (next) {
+    next.focus();
+    next.select();
+    return;
+  }
+  if (event.shiftKey) return;
+  const button = byId("predict-button");
+  if (!button.disabled) button.focus();
+  else {
+    inputs[0].focus();
+    inputs[0].select();
+  }
+});
+
 predictionForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!displayedRun || predicting) return;
